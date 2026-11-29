@@ -40,6 +40,7 @@ public:
     }
     void sunshineUnpair(const std::string& deviceName) override { sunshine_->unpair(deviceName); }
     json startupInfo() override;
+    void wakeDisplay() override;
 
     DisplayManager& display() { return *display_; }
 

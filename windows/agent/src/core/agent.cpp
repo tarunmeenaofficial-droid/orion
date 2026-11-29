@@ -397,6 +397,19 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
     };
 
     if (t == "ping") return json{{"t", "pong"}, {"re", m.id()}};
+    if (t == "client.log") {
+        // Diagnostics from the iPhone app, written into agent.log so both sides are in one place.
+        const json& lines = m.h.contains("lines") ? m.h["lines"] : json::array();
+        int n = 0;
+        for (auto& l : lines) {
+            if (!l.is_string() || ++n > 300) break;
+            std::string s = l.get<std::string>();
+            if (s.size() > 500) s.resize(500);
+            for (auto& ch : s) if (ch == '\n' || ch == '\r') ch = ' ';
+            OLOGI("[iPhone] %s", s.c_str());
+        }
+        return nullptr;
+    }
     if (t == "host.info") {
         return okFor(m, {{"t", "host.info"}, {"hostName", p_.hostName()}, {"agentVersion", ORION_VERSION}, {"startup", p_.startupInfo()},
                          {"sunshine", p_.sunshineInfo()}, {"addresses", p_.localAddresses()}});
@@ -411,6 +424,7 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
         p_.power(a);
         return nullptr;
     }
+    if (t == "display.wake") { p_.wakeDisplay(); return okFor(m); }
     if (t == "display.get") { need("display"); return okFor(m, p_.displayGet()); }
     if (t == "display.set" || t == "display.mode") { need("display"); return remember(okFor(m, p_.displaySet(m.h))); }
     if (t == "display.confirm") { need("display"); return okFor(m, p_.displayConfirm()); }

@@ -83,7 +83,7 @@ New-NetFirewallRule -DisplayName 'Orion Agent (TCP 47900)' -Direction Inbound -A
     -Program $agentExe -RemoteAddress LocalSubnet, '100.64.0.0/10' -Profile Any | Out-Null
 
 # Start at logon for this user, no window, restart if it crashes.
-$action = New-ScheduledTaskAction -Execute $agentExe
+$action = New-ScheduledTaskAction -Execute $agentExe -Argument '--background'
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew

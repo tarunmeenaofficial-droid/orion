@@ -1,0 +1,38 @@
+// Windows resources: app icon (id 1, also used for the tray and windows) and version info,
+// so Orion shows its name and icon in the Start menu, Task Manager and Apps & features.
+#include <winver.h>
+
+1 ICON "orion.ico"
+
+#ifndef ORION_VERSION_RC
+#define ORION_VERSION_RC 1,1,0,0
+#define ORION_VERSION_STR "1.1.0"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION ORION_VERSION_RC
+ PRODUCTVERSION ORION_VERSION_RC
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Orion"
+            VALUE "FileDescription", "Orion"
+            VALUE "FileVersion", ORION_VERSION_STR
+            VALUE "InternalName", "OrionAgent"
+            VALUE "OriginalFilename", "OrionAgent.exe"
+            VALUE "ProductName", "Orion"
+            VALUE "ProductVersion", ORION_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

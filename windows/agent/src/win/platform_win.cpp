@@ -211,10 +211,30 @@ json WinPlatform::sunshineConfigure(const json& req) {
 }
 
 json WinPlatform::startupInfo() {
-    int rc = runHidden(L"schtasks.exe /Query /TN \"OrionAgent\"");
+    // schtasks.exe can take seconds on a busy PC and this runs on every connect: cache the answer.
+    static std::mutex mu;
+    static uint64_t checkedAt = 0;
+    static bool taskRegistered = false;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (checkedAt == 0 || monotonicMs() - checkedAt > 5 * 60 * 1000) {
+            taskRegistered = runHidden(L"schtasks.exe /Query /TN \"OrionAgent\"", 5000) == 0;
+            checkedAt = monotonicMs();
+        }
+    }
     bool installed = false;
     bool sunshine = sunshineServiceRunning(&installed);
-    return json{{"agentTaskRegistered", rc == 0}, {"sunshineServiceInstalled", installed}, {"sunshineServiceRunning", sunshine}};
+    return json{{"agentTaskRegistered", taskRegistered}, {"sunshineServiceInstalled", installed}, {"sunshineServiceRunning", sunshine}};
+}
+
+void WinPlatform::wakeDisplay() {
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED);  // one-shot: turns the screen on / resets the idle timer
+    INPUT in[2]{};
+    in[0].type = in[1].type = INPUT_MOUSE;
+    in[0].mi.dwFlags = in[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+    in[0].mi.dx = 1;
+    in[1].mi.dx = -1;
+    SendInput(2, in, sizeof(INPUT));
 }
 
 }  // namespace orion::win

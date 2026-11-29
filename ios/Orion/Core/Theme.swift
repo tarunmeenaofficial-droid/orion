@@ -29,9 +29,45 @@ struct Card<Content: View>: View {
 /// Lightweight logger (unified logging). Never log keys, PINs or pairing codes.
 enum Log {
     private static let logger = Logger(subsystem: "app.orion.remote", category: "orion")
-    static func info(_ s: String) { logger.info("\(s, privacy: .public)") }
-    static func warn(_ s: String) { logger.warning("\(s, privacy: .public)") }
-    static func error(_ s: String) { logger.error("\(s, privacy: .public)") }
+    private static let lock = NSLock()
+    private static var pending: [String] = []
+    static func info(_ s: String) { logger.info("\(s, privacy: .public)"); keep("I", s) }
+    static func warn(_ s: String) { logger.warning("\(s, privacy: .public)"); keep("W", s) }
+    static func error(_ s: String) { logger.error("\(s, privacy: .public)"); keep("E", s) }
+
+    /// Recent lines are forwarded to the PC's agent.log (tray › Open log folder), so problems on the
+    /// iPhone can be diagnosed without a Mac. Bounded; noisy per-packet lines are not kept.
+    private static func keep(_ level: String, _ s: String) {
+        if s.hasPrefix("moonlight: ") && !(s.contains("ail") || s.contains("rror") || s.contains("erminat")) { return }
+        let f = DateFormatter.logTime.string(from: Date())
+        lock.lock()
+        pending.append("\(f) \(level) \(s.prefix(400))")
+        if pending.count > 300 { pending.removeFirst(pending.count - 300) }
+        lock.unlock()
+    }
+
+    static func drain() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = pending
+        pending.removeAll()
+        return out
+    }
+
+    static func requeue(_ lines: [String]) {
+        lock.lock()
+        pending.insert(contentsOf: lines.suffix(300 - min(300, pending.count)), at: 0)
+        lock.unlock()
+    }
+}
+
+extension DateFormatter {
+    static let logTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
 }
 
 enum Haptics {

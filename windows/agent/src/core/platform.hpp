@@ -52,6 +52,9 @@ public:
     virtual void sunshineApprovePairing(const std::string& deviceName, const std::string& pin) = 0;
     virtual void sunshineUnpair(const std::string& deviceName) = 0;
     virtual json startupInfo() = 0;  // {registered, runningAsTask}
+    // Makes the screen produce a fresh frame (turns it on, nudges the cursor 1 px and back) so a
+    // new stream gets its first picture even when the desktop is idle.
+    virtual void wakeDisplay() {}
 
     using EventSink = std::function<void(const json&)>;
     void setEventSink(EventSink s) { sink_ = std::move(s); }

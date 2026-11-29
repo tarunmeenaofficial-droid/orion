@@ -79,6 +79,8 @@ final class SessionModel {
     private let pathMonitor = NWPathMonitor()
     private var networkAvailable = true
     private var streamConfig: StreamConfig?
+    private var firstFrameWatch: Task<Void, Never>?
+    private var logFlush: Task<Void, Never>?
 
     private init() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -111,6 +113,7 @@ final class SessionModel {
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
+        Log.info("app phase: \(phase), state \(state)")
         switch phase {
         case .background:
             InputSender.shared.releaseAll()  // never leave keys/buttons held on the PC
@@ -150,6 +153,7 @@ final class SessionModel {
     }
 
     private func runConnect(_ h: SavedHost) async {
+        Log.info("connect: attempt \(attempt), screen \(screen), state \(state)")
         let reconnecting = screen == .viewer
         state = reconnecting ? .reconnecting(attempt) : .connecting
         if !reconnecting { screen = .connecting }
@@ -207,6 +211,7 @@ final class SessionModel {
     private func attachAgent(_ client: AgentClient) {
         agent?.close()
         agent = client
+        startLogFlush(client)
         client.onEvent = { [weak self] h, _ in Task { @MainActor in self?.handleAgentEvent(h) } }
         client.onClose = { [weak self, weak client] err in
             Task { @MainActor in
@@ -223,6 +228,21 @@ final class SessionModel {
                         self.connect()
                     }
                 }
+            }
+        }
+    }
+
+    /// Ships the iPhone's recent log lines to the PC (they land in agent.log) every few seconds.
+    private func startLogFlush(_ client: AgentClient) {
+        logFlush?.cancel()
+        logFlush = Task { [weak self, weak client] in
+            while !Task.isCancelled {
+                guard let client, self?.agent === client, client.isOpen else { return }
+                let lines = Log.drain()
+                if !lines.isEmpty {
+                    do { try await client.send("client.log", ["lines": lines]) } catch { Log.requeue(lines); return }
+                }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
     }
@@ -298,12 +318,32 @@ final class SessionModel {
                                hevc: prefs.preferHEVC, riKey: riKey, riKeyId: riKeyId)
         streamConfig = cfg
         StreamEngine.shared.audio.playLocally = prefs.audioOutput != .laptop
+        Log.info("stream: \(verb) app \(appId) \(w)x\(hgt)@\(fps) \(bitrate) kbps hevc=\(prefs.preferHEVC) codecs=\(codecs) via \(ip)")
         try await StreamEngine.shared.start(cfg)
-        statusText = "Waiting for first frame…"
+        Log.info("stream: connected, waiting for first frame")
+        statusText = "Waiting for the PC's screen…"
         // Streaming state is entered on the first decoded frame (handleStream .firstFrame).
-        Task {
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            if self.state == .negotiating { self.scheduleRetry(.other("Connected, but no video arrived. Check that the PC's firewall allows Sunshine (UDP 47998-48000).")) }
+        watchFirstFrame()
+    }
+
+    /// Windows only hands Sunshine a new picture when something on screen changes, so an idle
+    /// desktop can leave a fresh stream without its first frame. Instead of giving up (which made the
+    /// app reconnect in a loop), nudge the PC: an invisible 1-pixel mouse wiggle plus a keyframe
+    /// request every 1.5 s, and only fail after ~30 s with a clear reason.
+    private func watchFirstFrame() {
+        firstFrameWatch?.cancel()
+        firstFrameWatch = Task { [weak self] in
+            for i in 0..<20 {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self, !Task.isCancelled, self.state == .negotiating else { return }
+                if i == 0 { _ = try? await self.agent?.call("display.wake", timeout: 3) }
+                if i == 2 { self.statusText = "Waking up the PC's screen…" }
+                let dx: Int16 = i % 2 == 0 ? 1 : -1
+                LiSendMouseMoveEvent(dx, 0)
+                LiRequestIdrFrame()
+            }
+            guard let self, !Task.isCancelled, self.state == .negotiating else { return }
+            self.scheduleRetry(.other("Connected, but the PC sent no picture. Make sure the laptop screen is on (lid open or an external display connected) and Sunshine is allowed through the firewall."))
         }
     }
 
@@ -329,6 +369,8 @@ final class SessionModel {
         case .started:
             break
         case .firstFrame:
+            Log.info("stream: first frame decoded")
+            firstFrameWatch?.cancel()
             state = .streaming
             attempt = 0
             offlineReason = nil
@@ -348,8 +390,20 @@ final class SessionModel {
             Log.warn("stream terminated (\(code), graceful: \(graceful))")
             if graceful {
                 lastError = "The PC ended the stream."
+                connect()
+                return
             }
-            connect()
+            // Back off instead of reconnecting in a tight loop; after a few tries the offline screen
+            // explains what is wrong.
+            let reason: String
+            switch code {
+            case ML_ERROR_NO_VIDEO_TRAFFIC: reason = "No video reached the iPhone. The PC's firewall may be blocking Sunshine (UDP 47998-48000)."
+            case ML_ERROR_NO_VIDEO_FRAME: reason = "Video arrived but couldn't be shown. Try H.264 in Settings › Stream."
+            case ML_ERROR_UNEXPECTED_EARLY_TERMINATION: reason = "The PC stopped the stream right after it started. Restart Sunshine on the PC and try again."
+            default: reason = "The stream stopped (code \(code)). Reconnecting…"
+            }
+            lastError = reason
+            scheduleRetry(.other(reason))
         }
     }
 
@@ -372,6 +426,7 @@ final class SessionModel {
     /// Bounded exponential backoff (0.5 → 15 s, 6 attempts), then the offline screen with
     /// Retry Now and a slow (30 s) automatic retry. Never spins forever.
     private func scheduleRetry(_ reason: OfflineReason) {
+        Log.warn("retry \(attempt + 1): \(reason.detail)")
         offlineReason = reason
         let delays: [Double] = [0.5, 1, 2, 4, 8, 15]
         if attempt < delays.count && !manualDisconnect {

@@ -31,13 +31,15 @@ jobs:
           $p = Start-Process -FilePath $exe -ArgumentList '--set-sunshine-creds', 'test', 'test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "CLI failed (exit $($p.ExitCode))" }
           Get-Item $exe | Format-List Name, Length
-      - name: Package
+      - name: Build installer (Inno Setup)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item build/agent/Release/OrionAgent.exe, windows/installer/install.ps1, windows/installer/uninstall.ps1, windows/installer/README.txt dist/
-          Compress-Archive -Path dist/* -DestinationPath Orion-Windows.zip -Force
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Qp "/DBuildDir=$PWD\build\agent\Release" windows\installer\orion.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Get-Item dist\OrionSetup.exe | Format-List Name, Length
       - uses: actions/upload-artifact@v4
         with:
-          name: Orion-Windows
-          path: Orion-Windows.zip
+          name: OrionSetup
+          path: dist/OrionSetup.exe

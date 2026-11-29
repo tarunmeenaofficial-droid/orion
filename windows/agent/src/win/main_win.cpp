@@ -20,11 +20,15 @@ namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_SHOW_PAIRING = WM_APP + 2;
 constexpr UINT WM_PAIR_RESULT = WM_APP + 3;
+constexpr UINT WM_SHOW_HOME = WM_APP + 4;
+constexpr UINT_PTR TIMER_KEEPAWAKE = 2, TIMER_HOME = 3;
 constexpr int HOTKEY_RESTORE = 1;
-enum : UINT { ID_PAIR = 100, ID_RESTORE, ID_LOG, ID_QUIT, ID_REVOKE_BASE = 1000 };
+enum : UINT { ID_PAIR = 100, ID_RESTORE, ID_LOG, ID_QUIT, ID_OPEN, ID_REVOKE_BASE = 1000 };
 
 HINSTANCE g_inst;
-HWND g_main = nullptr, g_pairWnd = nullptr;
+HWND g_main = nullptr, g_pairWnd = nullptr, g_homeWnd = nullptr;
+HICON g_icon = nullptr;
+bool g_toldAboutTray = false;
 NOTIFYICONDATAW g_nid{};
 std::unique_ptr<WinPlatform> g_platform;
 std::unique_ptr<Agent> g_agent;
@@ -80,6 +84,13 @@ void balloon(const std::wstring& title, const std::wstring& text) {
     wcsncpy_s(g_nid.szInfo, text.c_str(), _TRUNCATE);
     g_nid.dwInfoFlags = NIIF_INFO;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+}
+
+// Shown once per run, the first time a window is closed: closing never stops Orion.
+void tellRunningInBackground() {
+    if (g_toldAboutTray) return;
+    g_toldAboutTray = true;
+    balloon(L"Orion is still running", L"Your iPhone can keep connecting. Orion lives in the tray (^ next to the clock).");
 }
 
 // ---------------------------------------------------------------- mDNS (_orion._tcp)
@@ -206,6 +217,7 @@ LRESULT CALLBACK PairProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(h, 1);
             if (g_pairStatus.empty()) g_agent->closePairingWindow();
             g_pairWnd = nullptr;
+            tellRunningInBackground();
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -213,17 +225,133 @@ LRESULT CALLBACK PairProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 void showPairing() {
     if (g_pairWnd) {
+        ShowWindow(g_pairWnd, SW_RESTORE);
         SetForegroundWindow(g_pairWnd);
         return;
     }
     g_pairInfo = g_agent->openPairingWindow(120);
     g_pairStatus.clear();
     int w = 440, h = 640;
-    g_pairWnd = CreateWindowExW(WS_EX_TOPMOST, L"OrionPair", L"Orion - Pair iPhone", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+    g_pairWnd = CreateWindowExW(0, L"OrionPair", L"Orion - Pair iPhone", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                 (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - h) / 2, w, h, nullptr, nullptr,
                                 g_inst, nullptr);
     ShowWindow(g_pairWnd, SW_SHOWNORMAL);
     SetForegroundWindow(g_pairWnd);
+}
+
+// ---------------------------------------------------------------- home window
+// What opens when you start Orion from the Start menu or click the tray icon. Closing or minimizing
+// it only hides the window: the agent keeps serving the iPhone in the background.
+std::wstring homeText() {
+    size_t live = g_agent->liveSessions();
+    auto devs = g_agent->trustedDevices();
+    bool sunInstalled = false;
+    bool sunRunning = sunshineServiceRunning(&sunInstalled);
+    std::wstring t;
+    t += live > 0 ? L"\x25CF  iPhone connected\n" : L"\x25CB  Waiting for your iPhone\n";
+    t += sunRunning ? L"\x25CF  Streaming service running\n"
+                    : (sunInstalled ? L"\x25CB  Streaming service (Sunshine) is stopped\n" : L"\x25CB  Streaming service (Sunshine) not installed\n");
+    t += L"\nPaired iPhones:\n";
+    if (devs.empty()) t += L"   none yet - click Pair new iPhone\n";
+    for (auto& d : devs) t += L"   " + widen(d.name) + L"\n";
+    std::wstring addrs;
+    for (auto& a : g_platform->localAddresses()) addrs += (addrs.empty() ? L"" : L"   ") + widen(a);
+    t += L"\nThis PC: " + widen(g_platform->hostName()) + L"   " + addrs + L"\n";
+    return t;
+}
+
+std::wstring g_homeText;
+
+LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            HFONT ui = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            HWND b1 = CreateWindowW(L"BUTTON", L"Pair new iPhone", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 24, 316, 180, 36, h,
+                                    (HMENU)(UINT_PTR)ID_PAIR, g_inst, nullptr);
+            HWND b2 = CreateWindowW(L"BUTTON", L"Open log folder", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 316, 150, 36, h,
+                                    (HMENU)(UINT_PTR)ID_LOG, g_inst, nullptr);
+            SendMessageW(b1, WM_SETFONT, (WPARAM)ui, TRUE);
+            SendMessageW(b2, WM_SETFONT, (WPARAM)ui, TRUE);
+            SetPropW(h, L"font", ui);
+            g_homeText = homeText();
+            SetTimer(h, TIMER_HOME, 2000, nullptr);
+            return 0;
+        }
+        case WM_TIMER: {
+            if (!IsWindowVisible(h) || IsIconic(h)) return 0;
+            std::wstring t = homeText();
+            if (t != g_homeText) {  // repaint only on change (no flicker)
+                g_homeText = t;
+                InvalidateRect(h, nullptr, TRUE);
+            }
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == ID_PAIR) PostMessageW(g_main, WM_SHOW_PAIRING, 0, 0);
+            if (LOWORD(wp) == ID_LOG) ShellExecuteW(nullptr, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        case WM_CTLCOLORBTN:
+            return (LRESULT)GetStockObject(NULL_BRUSH);
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc;
+            GetClientRect(h, &rc);
+            HBRUSH bg = CreateSolidBrush(RGB(11, 15, 22));
+            FillRect(dc, &rc, bg);
+            DeleteObject(bg);
+            SetBkMode(dc, TRANSPARENT);
+            HFONT big = CreateFontW(-28, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            HFONT body = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            HFONT note = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            DrawIconEx(dc, 24, 22, g_icon, 36, 36, 0, nullptr, DI_NORMAL);
+            SelectObject(dc, big);
+            SetTextColor(dc, RGB(242, 244, 248));
+            RECT t{72, 22, rc.right - 24, 60};
+            DrawTextW(dc, L"Orion", -1, &t, DT_LEFT);
+            SelectObject(dc, body);
+            SetTextColor(dc, RGB(48, 209, 88));
+            RECT t1{24, 74, rc.right - 24, 98};
+            DrawTextW(dc, L"Running in the background", -1, &t1, DT_LEFT);
+            SetTextColor(dc, RGB(220, 224, 232));
+            RECT t2{24, 106, rc.right - 24, 306};
+            DrawTextW(dc, g_homeText.c_str(), -1, &t2, DT_LEFT | DT_WORDBREAK);
+            SelectObject(dc, note);
+            SetTextColor(dc, RGB(140, 150, 165));
+            RECT t3{24, 366, rc.right - 24, rc.bottom - 8};
+            DrawTextW(dc, L"Closing this window keeps Orion running, so your iPhone can connect any time. To stop Orion, right-click "
+                          L"the tray icon and choose Quit.",
+                      -1, &t3, DT_LEFT | DT_WORDBREAK);
+            DeleteObject(big);
+            DeleteObject(body);
+            DeleteObject(note);
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_CLOSE:
+            ShowWindow(h, SW_HIDE);  // hide, never quit
+            tellRunningInBackground();
+            return 0;
+        case WM_DESTROY:
+            KillTimer(h, TIMER_HOME);
+            if (HFONT f = (HFONT)RemovePropW(h, L"font")) DeleteObject(f);
+            g_homeWnd = nullptr;
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+void showHome() {
+    if (!g_homeWnd) {
+        int w = 480, hgt = 470;
+        g_homeWnd = CreateWindowExW(0, L"OrionHome", L"Orion", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                    (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - hgt) / 2, w, hgt, nullptr,
+                                    nullptr, g_inst, nullptr);
+    }
+    g_homeText = homeText();
+    InvalidateRect(g_homeWnd, nullptr, TRUE);
+    ShowWindow(g_homeWnd, IsIconic(g_homeWnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g_homeWnd);
 }
 
 // ---------------------------------------------------------------- tray
@@ -233,6 +361,7 @@ void showMenu() {
                           std::to_wstring(g_agent->liveSessions()) + L" connection(s)";
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, status.c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | MF_DEFAULT, ID_OPEN, L"Open Orion");
     AppendMenuW(m, MF_STRING, ID_PAIR, L"Pair iPhone...");
     HMENU devs = CreatePopupMenu();
     g_menuDevices = g_agent->trustedDevices();
@@ -243,7 +372,7 @@ void showMenu() {
     AppendMenuW(m, MF_STRING, ID_RESTORE, L"Restore laptop display\tCtrl+Alt+Shift+F12");
     AppendMenuW(m, MF_STRING, ID_LOG, L"Open log folder");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit Orion Agent");
+    AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit Orion");
     POINT pt;
     GetCursorPos(&pt);
     SetForegroundWindow(g_main);
@@ -260,15 +389,26 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_TRAY:
             if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) showMenu();
-            else if (LOWORD(lp) == WM_LBUTTONDBLCLK) showPairing();
+            else if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) showHome();
             return 0;
         case WM_SHOW_PAIRING:
             showPairing();
             return 0;
+        case WM_SHOW_HOME:
+            showHome();
+            return 0;
+        case WM_TIMER:
+            if (wp == TIMER_KEEPAWAKE) {
+                // While an iPhone is connected the PC must not fall asleep under it.
+                if (g_agent && g_agent->liveSessions() > 0) SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                else SetThreadExecutionState(ES_CONTINUOUS);
+            }
+            return 0;
         case WM_PAIR_RESULT: {
             auto* name = (std::string*)lp;
             if (wp) {
-                g_pairStatus = L"Paired with " + widen(*name) + L". You can close this window.";
+                g_pairStatus = L"Paired with " + widen(*name) + L". You can close this window - Orion keeps running.";
+                if (g_homeWnd) InvalidateRect(g_homeWnd, nullptr, TRUE);
                 balloon(L"iPhone paired", widen(*name) + L" can now connect to this PC.");
             } else {
                 g_pairStatus = L"Pairing was declined.";
@@ -290,6 +430,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             UINT id = LOWORD(wp);
             if (id == ID_PAIR) showPairing();
+            else if (id == ID_OPEN) showHome();
             else if (id == ID_RESTORE) g_platform->privacyRestore();
             else if (id == ID_LOG) ShellExecuteW(nullptr, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             else if (id == ID_QUIT) DestroyWindow(h);
@@ -302,6 +443,9 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_ENDSESSION:
         case WM_DESTROY:
+            KillTimer(h, TIMER_KEEPAWAKE);
+            SetThreadExecutionState(ES_CONTINUOUS);
+            if (g_homeWnd) DestroyWindow(g_homeWnd);
             UnregisterHotKey(h, HOTKEY_RESTORE);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             if (msg == WM_DESTROY) PostQuitMessage(0);
@@ -317,6 +461,18 @@ int handleCli(int argc, wchar_t** argv) {
         return dpapiSave(dataDir() / L"sunshine.dpapi", j.dump()) ? 0 : 1;
     }
     if (cmd == L"--version") return 0;
+    if (cmd == L"--quit") {
+        // Used by the installer/uninstaller: stop the running agent gracefully (restores the display).
+        HWND w = FindWindowW(L"OrionAgentMain", nullptr);
+        if (!w) return 0;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        PostMessageW(w, WM_COMMAND, ID_QUIT, 0);
+        DWORD rc = proc ? WaitForSingleObject(proc, 8000) : WAIT_FAILED;
+        if (proc) CloseHandle(proc);
+        return rc == WAIT_OBJECT_0 ? 0 : 2;
+    }
     return -1;  // not a CLI command
 }
 
@@ -330,12 +486,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         int rc = handleCli(argc, argv);
         if (rc >= 0) return rc;
     }
-    bool showPairOnStart = argc >= 2 && std::wstring(argv[1]) == L"--pair";
+    // --pair: show the QR code. --background: no window (used at sign-in). No argument (Start menu,
+    // desktop shortcut, double-click): show the Orion window.
+    std::wstring arg1 = argc >= 2 ? std::wstring(argv[1]) : L"";
+    bool showPairOnStart = arg1 == L"--pair";
+    bool background = arg1 == L"--background";
 
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\OrionAgentSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (showPairOnStart)
-            if (HWND other = FindWindowW(L"OrionAgentMain", nullptr)) PostMessageW(other, WM_SHOW_PAIRING, 0, 0);
+        // Already running: bring the running Orion forward instead of starting a second copy.
+        if (!background) {
+            HWND other = nullptr;
+            for (int i = 0; i < 50 && !(other = FindWindowW(L"OrionAgentMain", nullptr)); i++) Sleep(100);  // it may still be starting
+            if (other) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(other, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(other, showPairOnStart ? WM_SHOW_PAIRING : WM_SHOW_HOME, 0, 0);
+            }
+        }
         return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -359,9 +528,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     pc.hInstance = inst;
     pc.lpszClassName = L"OrionPair";
     pc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    HICON icon = makeIcon();
+    HICON icon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+    if (!icon) icon = makeIcon();
+    g_icon = icon;
     pc.hIcon = icon;
     RegisterClassW(&pc);
+    WNDCLASSW hc{};
+    hc.lpfnWndProc = HomeProc;
+    hc.hInstance = inst;
+    hc.lpszClassName = L"OrionHome";
+    hc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    hc.hIcon = icon;
+    RegisterClassW(&hc);
     // Hidden top-level window (not message-only) so it receives WM_DISPLAYCHANGE broadcasts.
     g_main = CreateWindowExW(WS_EX_TOOLWINDOW, L"OrionAgentMain", L"Orion Agent", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
 
@@ -382,11 +560,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
     g_nid.hIcon = icon;
-    wcsncpy_s(g_nid.szTip, L"Orion Agent", _TRUNCATE);
+    wcsncpy_s(g_nid.szTip, L"Orion - running in the background", _TRUNCATE);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
     if (!RegisterHotKey(g_main, HOTKEY_RESTORE, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12))
         OLOGW("could not register Ctrl+Alt+Shift+F12 (in use by another app)");
-    if (showPairOnStart) PostMessageW(g_main, WM_SHOW_PAIRING, 0, 0);
+    SetTimer(g_main, TIMER_KEEPAWAKE, 15000, nullptr);
+    if (showPairOnStart || (!background && g_agent->trustedDevices().empty())) PostMessageW(g_main, WM_SHOW_PAIRING, 0, 0);
+    else if (!background) PostMessageW(g_main, WM_SHOW_HOME, 0, 0);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
