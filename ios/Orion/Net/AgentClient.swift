@@ -161,6 +161,8 @@ final class AgentClient {
         switch e {
         case .posix(let code) where code == .ECONNREFUSED:
             return AgentError(code: "refused", message: "The PC refused the connection (is Orion Agent running?).")
+        case .posix(let code) where code == .ENETDOWN:
+            return AgentError(code: "unreachable", message: "Your iPhone isn't on Wi-Fi. Connect it to the same Wi-Fi as the PC (or turn on Tailscale) and try again.")
         case .posix(let code) where code == .ENETUNREACH || code == .EHOSTUNREACH || code == .ETIMEDOUT:
             return AgentError(code: "unreachable", message: "The PC is not reachable on this network.")
         case .dns:
