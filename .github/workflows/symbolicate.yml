@@ -1,0 +1,35 @@
+# Turns "Orion+0xOFFSET" frames from crash reports (forwarded into agent.log) into function names
+# and source lines, using the dSYM uploaded by the iOS build named in .github/symbolicate.txt.
+name: Symbolicate crash
+on:
+  push:
+    paths: [".github/symbolicate.txt", ".github/workflows/symbolicate.yml"]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  symbolicate:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read request
+        id: req
+        run: |
+          echo "run=$(grep '^run=' .github/symbolicate.txt | cut -d= -f2)" >> $GITHUB_OUTPUT
+          echo "addrs=$(grep '^addrs=' .github/symbolicate.txt | cut -d= -f2-)" >> $GITHUB_OUTPUT
+      - uses: actions/download-artifact@v4
+        with:
+          name: Orion-dSYM
+          run-id: ${{ steps.req.outputs.run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Symbolicate
+        run: |
+          unzip -q Orion-dSYM.zip
+          DW=Orion.app.dSYM/Contents/Resources/DWARF/Orion
+          dwarfdump --uuid "$DW"
+          for a in ${{ steps.req.outputs.addrs }}; do
+            addr=$(printf '0x%x' $((0x100000000 + a)))
+            echo "== $a"
+            atos -arch arm64 -o "$DW" -l 0x100000000 -i "$addr"
+          done
