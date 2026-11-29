@@ -18,11 +18,14 @@ jobs:
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)" && xcodebuild -version
       - name: Generate Xcode project
         run: brew install xcodegen && cd ios && xcodegen generate
-      - name: Unit tests (iPhone 16 Pro simulator)
+      - name: Unit tests (iPhone simulator)
         run: |
           cd ios
+          # Use whichever iPhone simulator this runner image has (names change between images).
+          UDID=$(xcodebuild -project Orion.xcodeproj -scheme Orion -showdestinations 2>/dev/null | grep "platform:iOS Simulator" | grep "name:iPhone" | head -1 | sed -E 's/.*id:([^,]+),.*/\1/')
+          echo "Simulator: $UDID"
           xcodebuild test -project Orion.xcodeproj -scheme Orion \
-            -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
+            -destination "id=$UDID" \
             CODE_SIGNING_ALLOWED=NO | xcbeautify --renderer github-actions
       - name: Build for device (unsigned)
         run: |

@@ -43,11 +43,18 @@ enum RouteSelector {
         }
     }
 
+    static let hotspotAddress = "192.168.137.1"
+
     static func candidates(for host: SavedHost, bonjour: NWEndpoint?) -> [Candidate] {
         let port = NWEndpoint.Port(rawValue: UInt16(clamping: host.agentPort))!
         var lan: [Candidate] = []
         if let b = bonjour { lan.append(Candidate(kind: .lan, label: "Bonjour", endpoint: b)) }
         for a in host.lanAddresses { lan.append(Candidate(kind: .lan, label: a, endpoint: .hostPort(host: .init(a), port: port))) }
+        // The PC's own Windows Mobile Hotspot always uses 192.168.137.1: lets the iPhone find the PC
+        // when joined to the laptop's hotspot (no router, no internet) even before it learned that address.
+        if !host.lanAddresses.contains(hotspotAddress) {
+            lan.append(Candidate(kind: .lan, label: hotspotAddress, endpoint: .hostPort(host: .init(hotspotAddress), port: port)))
+        }
         let net = host.internetAddresses.map { Candidate(kind: .internet, label: $0, endpoint: .hostPort(host: .init($0), port: port)) }
         return lan + net
     }

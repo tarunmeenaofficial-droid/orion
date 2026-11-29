@@ -17,7 +17,7 @@ target_compile_definitions(orion_mbedtls PUBLIC MBEDTLS_USER_CONFIG_FILE="orion_
 add_executable(OrionAgent WIN32
   src/core/util.cpp src/core/crypto.cpp src/core/mbedtls_threading.cpp src/core/frame.cpp src/core/tls.cpp
   src/core/paths.cpp src/core/transfer.cpp src/core/agent.cpp
-  src/win/win_common.cpp src/win/display_win.cpp src/win/sunshine_win.cpp src/win/platform_win.cpp src/win/main_win.cpp
+  src/win/win_common.cpp src/win/display_win.cpp src/win/sunshine_win.cpp src/win/platform_win.cpp src/win/hotspot_win.cpp src/win/main_win.cpp
   ${ROOT}/third_party/qrcodegen/qrcodegen.cpp
   res/agent.rc)
 target_include_directories(OrionAgent PRIVATE ${ROOT}/third_party)

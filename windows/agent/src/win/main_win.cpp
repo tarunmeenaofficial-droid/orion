@@ -10,6 +10,7 @@
 #include <future>
 
 #include "../core/agent.hpp"
+#include "hotspot_win.hpp"
 #include "platform_win.hpp"
 
 using namespace orion;
@@ -21,14 +22,21 @@ constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_SHOW_PAIRING = WM_APP + 2;
 constexpr UINT WM_PAIR_RESULT = WM_APP + 3;
 constexpr UINT WM_SHOW_HOME = WM_APP + 4;
+constexpr UINT WM_HOTSPOT = WM_APP + 5;
 constexpr UINT_PTR TIMER_KEEPAWAKE = 2, TIMER_HOME = 3;
 constexpr int HOTKEY_RESTORE = 1;
-enum : UINT { ID_PAIR = 100, ID_RESTORE, ID_LOG, ID_QUIT, ID_OPEN, ID_REVOKE_BASE = 1000 };
+enum : UINT { ID_PAIR = 100, ID_RESTORE, ID_LOG, ID_QUIT, ID_OPEN, ID_HOTSPOT, ID_HOTSPOT_AUTO, ID_REVOKE_BASE = 1000 };
 
 HINSTANCE g_inst;
 HWND g_main = nullptr, g_pairWnd = nullptr, g_homeWnd = nullptr;
 HICON g_icon = nullptr;
 bool g_toldAboutTray = false;
+HotspotState g_hotspot;                 // last known state (UI thread)
+std::atomic<bool> g_hotspotBusy{false};  // a PowerShell call is running
+std::wstring g_hotspotBusyText;
+bool g_hotspotUserAction = false;
+HWND g_hotspotBtn = nullptr, g_hotspotAutoChk = nullptr;
+HBRUSH g_darkBrush = nullptr;
 NOTIFYICONDATAW g_nid{};
 std::unique_ptr<WinPlatform> g_platform;
 std::unique_ptr<Agent> g_agent;
@@ -239,6 +247,69 @@ void showPairing() {
     SetForegroundWindow(g_pairWnd);
 }
 
+// ---------------------------------------------------------------- phone hotspot
+// The laptop's own Wi-Fi hotspot gives the iPhone a direct, one-hop link (lowest lag, no router,
+// no internet needed). PowerShell/WinRT calls take seconds, so they run on a worker thread.
+void hotspotRequest(int op /* 0 query, 1 start, 2 stop */, bool userAction) {
+    if (g_hotspotBusy.exchange(true)) return;
+    g_hotspotUserAction = userAction;
+    g_hotspotBusyText = op == 1 ? L"Starting hotspot..." : op == 2 ? L"Stopping hotspot..." : L"";
+    if (g_homeWnd) InvalidateRect(g_homeWnd, nullptr, TRUE);
+    std::thread([op] {
+        HotspotState st = op == 0 ? hotspotQuery() : hotspotSet(op == 1);
+        PostMessageW(g_main, WM_HOTSPOT, 0, (LPARAM) new HotspotState(st));
+    }).detach();
+}
+
+std::wstring hotspotText() {
+    if (g_hotspotBusy && !g_hotspotBusyText.empty()) return g_hotspotBusyText;
+    const auto& h = g_hotspot;
+    if (h.state == "noconnection") return L"Unavailable: Windows needs the laptop's Wi-Fi turned on (it doesn't need internet).";
+    if (h.state == "error") return L"Couldn't control the hotspot: " + widen(h.error);
+    if (h.state.empty() || h.state == "Unknown") return L"Checking...";
+    std::wstring t;
+    if (h.on()) {
+        std::wstring band = h.band == "FiveGigahertz" ? L"5 GHz" : h.band == "TwoPointFourGigahertz" ? L"2.4 GHz" : h.band == "SixGigahertz" ? L"6 GHz" : L"auto band";
+        t = L"On - " + band + L" - " + std::to_wstring(h.clients) + (h.clients == 1 ? L" device" : L" devices") + L"\n";
+        t += L"Network: " + widen(h.ssid) + L"\nPassword: " + widen(h.pass) + L"\n";
+        t += L"On the iPhone: scan the code with the Camera, or join this network in Settings > Wi-Fi.";
+    } else if (h.state == "InTransition") {
+        t = L"Changing...";
+    } else {
+        t = L"Off. Turn it on to connect the iPhone straight to this laptop.";
+    }
+    if (!h.note.empty()) t += L"\n" + widen(h.note);
+    return t;
+}
+
+std::string wifiQrPayload(const HotspotState& h) {
+    auto esc = [](const std::string& v) {
+        std::string o;
+        for (char c : v) {
+            if (c == '\\' || c == ';' || c == ',' || c == ':' || c == '"') o += '\\';
+            o += c;
+        }
+        return o;
+    };
+    return "WIFI:T:WPA;S:" + esc(h.ssid) + ";P:" + esc(h.pass) + ";;";
+}
+
+void drawQr(HDC dc, const std::string& text, int ox, int oy, int box) {
+    auto qr = qrcodegen::QrCode::encodeText(text.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
+    int n = qr.getSize(), quiet = 3;
+    int scale = std::max(1, box / (n + 2 * quiet));
+    int qsize = scale * (n + 2 * quiet);
+    RECT qrect{ox, oy, ox + qsize, oy + qsize};
+    FillRect(dc, &qrect, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++)
+            if (qr.getModule(x, y)) {
+                RECT m{ox + (x + quiet) * scale, oy + (y + quiet) * scale, ox + (x + quiet + 1) * scale, oy + (y + quiet + 1) * scale};
+                FillRect(dc, &m, black);
+            }
+}
+
 // ---------------------------------------------------------------- home window
 // What opens when you start Orion from the Start menu or click the tray icon. Closing or minimizing
 // it only hides the window: the agent keeps serving the iPhone in the background.
@@ -266,12 +337,16 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             HFONT ui = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-            HWND b1 = CreateWindowW(L"BUTTON", L"Pair new iPhone", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 24, 316, 180, 36, h,
+            g_hotspotBtn = CreateWindowW(L"BUTTON", g_hotspot.on() ? L"Stop hotspot" : L"Start hotspot", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                         24, 452, 180, 36, h, (HMENU)(UINT_PTR)ID_HOTSPOT, g_inst, nullptr);
+            g_hotspotAutoChk = CreateWindowW(L"BUTTON", L"Turn on whenever Orion starts", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 216, 452,
+                                             240, 36, h, (HMENU)(UINT_PTR)ID_HOTSPOT_AUTO, g_inst, nullptr);
+            SendMessageW(g_hotspotAutoChk, BM_SETCHECK, hotspotAutoStart() ? BST_CHECKED : BST_UNCHECKED, 0);
+            HWND b1 = CreateWindowW(L"BUTTON", L"Pair new iPhone", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 24, 504, 180, 36, h,
                                     (HMENU)(UINT_PTR)ID_PAIR, g_inst, nullptr);
-            HWND b2 = CreateWindowW(L"BUTTON", L"Open log folder", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 316, 150, 36, h,
+            HWND b2 = CreateWindowW(L"BUTTON", L"Open log folder", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 216, 504, 150, 36, h,
                                     (HMENU)(UINT_PTR)ID_LOG, g_inst, nullptr);
-            SendMessageW(b1, WM_SETFONT, (WPARAM)ui, TRUE);
-            SendMessageW(b2, WM_SETFONT, (WPARAM)ui, TRUE);
+            for (HWND c : {g_hotspotBtn, g_hotspotAutoChk, b1, b2}) SendMessageW(c, WM_SETFONT, (WPARAM)ui, TRUE);
             SetPropW(h, L"font", ui);
             g_homeText = homeText();
             SetTimer(h, TIMER_HOME, 2000, nullptr);
@@ -279,6 +354,8 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_TIMER: {
             if (!IsWindowVisible(h) || IsIconic(h)) return 0;
+            static int ticks = 0;
+            if (++ticks % 5 == 0) hotspotRequest(0, false);  // refresh hotspot status every ~10 s
             std::wstring t = homeText();
             if (t != g_homeText) {  // repaint only on change (no flicker)
                 g_homeText = t;
@@ -289,9 +366,17 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND:
             if (LOWORD(wp) == ID_PAIR) PostMessageW(g_main, WM_SHOW_PAIRING, 0, 0);
             if (LOWORD(wp) == ID_LOG) ShellExecuteW(nullptr, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (LOWORD(wp) == ID_HOTSPOT) hotspotRequest(g_hotspot.on() ? 2 : 1, true);
+            if (LOWORD(wp) == ID_HOTSPOT_AUTO) setHotspotAutoStart(SendMessageW(g_hotspotAutoChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
             return 0;
         case WM_CTLCOLORBTN:
             return (LRESULT)GetStockObject(NULL_BRUSH);
+        case WM_CTLCOLORSTATIC: {  // the checkbox: light text on the dark background
+            if (!g_darkBrush) g_darkBrush = CreateSolidBrush(RGB(11, 15, 22));
+            SetTextColor((HDC)wp, RGB(220, 224, 232));
+            SetBkColor((HDC)wp, RGB(11, 15, 22));
+            return (LRESULT)g_darkBrush;
+        }
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(h, &ps);
@@ -314,11 +399,21 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             RECT t1{24, 74, rc.right - 24, 98};
             DrawTextW(dc, L"Running in the background", -1, &t1, DT_LEFT);
             SetTextColor(dc, RGB(220, 224, 232));
-            RECT t2{24, 106, rc.right - 24, 306};
+            RECT t2{24, 106, rc.right - 24, 290};
             DrawTextW(dc, g_homeText.c_str(), -1, &t2, DT_LEFT | DT_WORDBREAK);
+            // Phone hotspot section
+            SetTextColor(dc, RGB(242, 244, 248));
+            RECT th{24, 290, rc.right - 24, 314};
+            DrawTextW(dc, L"Phone hotspot  (lowest lag, no router or internet)", -1, &th, DT_LEFT);
             SelectObject(dc, note);
+            SetTextColor(dc, g_hotspot.on() ? RGB(48, 209, 88) : RGB(165, 175, 190));
+            bool qr = g_hotspot.on() && !g_hotspot.ssid.empty() && !g_hotspotBusy;
+            RECT ts{24, 318, qr ? rc.right - 170 : rc.right - 24, 446};
+            std::wstring hs = hotspotText();
+            DrawTextW(dc, hs.c_str(), -1, &ts, DT_LEFT | DT_WORDBREAK);
+            if (qr) drawQr(dc, wifiQrPayload(g_hotspot), rc.right - 160, 312, 136);
             SetTextColor(dc, RGB(140, 150, 165));
-            RECT t3{24, 366, rc.right - 24, rc.bottom - 8};
+            RECT t3{24, 552, rc.right - 24, rc.bottom - 8};
             DrawTextW(dc, L"Closing this window keeps Orion running, so your iPhone can connect any time. To stop Orion, right-click "
                           L"the tray icon and choose Quit.",
                       -1, &t3, DT_LEFT | DT_WORDBREAK);
@@ -336,6 +431,7 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(h, TIMER_HOME);
             if (HFONT f = (HFONT)RemovePropW(h, L"font")) DeleteObject(f);
             g_homeWnd = nullptr;
+            g_hotspotBtn = g_hotspotAutoChk = nullptr;
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -343,12 +439,13 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 void showHome() {
     if (!g_homeWnd) {
-        int w = 480, hgt = 470;
+        int w = 500, hgt = 660;
         g_homeWnd = CreateWindowExW(0, L"OrionHome", L"Orion", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                     (GetSystemMetrics(SM_CXSCREEN) - w) / 2, (GetSystemMetrics(SM_CYSCREEN) - hgt) / 2, w, hgt, nullptr,
                                     nullptr, g_inst, nullptr);
     }
     g_homeText = homeText();
+    hotspotRequest(0, false);
     InvalidateRect(g_homeWnd, nullptr, TRUE);
     ShowWindow(g_homeWnd, IsIconic(g_homeWnd) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g_homeWnd);
@@ -363,6 +460,7 @@ void showMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | MF_DEFAULT, ID_OPEN, L"Open Orion");
     AppendMenuW(m, MF_STRING, ID_PAIR, L"Pair iPhone...");
+    AppendMenuW(m, MF_STRING | (g_hotspotBusy ? MF_GRAYED : 0), ID_HOTSPOT, g_hotspot.on() ? L"Stop phone hotspot" : L"Start phone hotspot");
     HMENU devs = CreatePopupMenu();
     g_menuDevices = g_agent->trustedDevices();
     if (g_menuDevices.empty()) AppendMenuW(devs, MF_STRING | MF_GRAYED, 0, L"No paired devices");
@@ -397,6 +495,25 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SHOW_HOME:
             showHome();
             return 0;
+        case WM_HOTSPOT: {
+            std::unique_ptr<HotspotState> st((HotspotState*)lp);
+            bool wasOn = g_hotspot.on();
+            g_hotspot = *st;
+            g_hotspotBusy = false;
+            g_hotspotBusyText.clear();
+            if (g_hotspotBtn) SetWindowTextW(g_hotspotBtn, g_hotspot.on() ? L"Stop hotspot" : L"Start hotspot");
+            if (g_homeWnd) InvalidateRect(g_homeWnd, nullptr, TRUE);
+            if (g_hotspotUserAction || g_hotspot.on() != wasOn) {
+                if (g_hotspot.on() && !wasOn)
+                    balloon(L"Phone hotspot is on", L"On the iPhone, join \"" + widen(g_hotspot.ssid) + L"\" in Settings > Wi-Fi.");
+                else if (g_hotspotUserAction && g_hotspot.state == "error")
+                    balloon(L"Hotspot problem", widen(g_hotspot.error));
+                else if (g_hotspotUserAction && g_hotspot.state == "noconnection")
+                    balloon(L"Hotspot unavailable", L"Turn on the laptop's Wi-Fi first (internet isn't needed).");
+            }
+            g_hotspotUserAction = false;
+            return 0;
+        }
         case WM_TIMER:
             if (wp == TIMER_KEEPAWAKE) {
                 // While an iPhone is connected the PC must not fall asleep under it.
@@ -431,6 +548,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             UINT id = LOWORD(wp);
             if (id == ID_PAIR) showPairing();
             else if (id == ID_OPEN) showHome();
+            else if (id == ID_HOTSPOT) hotspotRequest(g_hotspot.on() ? 2 : 1, true);
             else if (id == ID_RESTORE) g_platform->privacyRestore();
             else if (id == ID_LOG) ShellExecuteW(nullptr, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             else if (id == ID_QUIT) DestroyWindow(h);
@@ -565,6 +683,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (!RegisterHotKey(g_main, HOTKEY_RESTORE, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12))
         OLOGW("could not register Ctrl+Alt+Shift+F12 (in use by another app)");
     SetTimer(g_main, TIMER_KEEPAWAKE, 15000, nullptr);
+    if (hotspotAutoStart()) hotspotRequest(1, false);
     if (showPairOnStart || (!background && g_agent->trustedDevices().empty())) PostMessageW(g_main, WM_SHOW_PAIRING, 0, 0);
     else if (!background) PostMessageW(g_main, WM_SHOW_HOME, 0, 0);
 
