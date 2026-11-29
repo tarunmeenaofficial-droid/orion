@@ -27,7 +27,9 @@ jobs:
         shell: pwsh
         run: |
           $exe = "build/agent/Release/OrionAgent.exe"
-          & $exe --set-sunshine-creds test test; if ($LASTEXITCODE -ne 0) { throw "CLI failed" }
+          # GUI-subsystem exe: Start-Process -Wait is required to get a real exit code.
+          $p = Start-Process -FilePath $exe -ArgumentList '--set-sunshine-creds', 'test', 'test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CLI failed (exit $($p.ExitCode))" }
           Get-Item $exe | Format-List Name, Length
       - name: Package
         shell: pwsh

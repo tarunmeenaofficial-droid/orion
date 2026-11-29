@@ -72,8 +72,9 @@ Copy-Item $agentSrc $agentExe -Force
 Copy-Item (Join-Path $here 'uninstall.ps1') $installDir -Force -ErrorAction SilentlyContinue
 
 # Store Sunshine credentials DPAPI-encrypted for the current user (never in plain text).
-& $agentExe --set-sunshine-creds $sunUser $sunPass
-if ($LASTEXITCODE -ne 0) { throw "Could not store credentials for Orion Agent" }
+# OrionAgent.exe is a GUI-subsystem program: PowerShell's & would not wait for it or set $LASTEXITCODE.
+$p = Start-Process -FilePath $agentExe -ArgumentList '--set-sunshine-creds', $sunUser, $sunPass -Wait -PassThru -WindowStyle Hidden
+if ($p.ExitCode -ne 0) { throw "Could not store credentials for Orion Agent (exit $($p.ExitCode))" }
 Remove-Variable sunPass
 
 # Firewall: agent port only from LAN + Tailscale. Sunshine adds its own rules during install.
