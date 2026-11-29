@@ -14,6 +14,7 @@ final class AudioRenderer {
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
     private var channels = 2
+    private var samplesPerFrame = 240
     private let sampleRate = 48_000
 
     // Interleaved float ring buffer (1 s stereo).
@@ -42,6 +43,7 @@ final class AudioRenderer {
     /// When false (output = laptop only) packets are discarded without decoding.
     var playLocally = true
     private(set) var underruns = 0
+    private(set) var lostPackets = 0
     private var observers: [NSObjectProtocol] = []  // main thread only
 
     func setup(sampleRate: Int32, channels: Int32, streams: Int32, coupled: Int32, samplesPerFrame: Int32,
@@ -57,6 +59,7 @@ final class AudioRenderer {
         decoder = d
         os_unfair_lock_lock(lock)
         self.channels = Int(channels)
+        self.samplesPerFrame = Int(samplesPerFrame)
         readPos = 0; writePos = 0; fill = 0; priming = true; targetMs = 60; cleanStreak = 0
         os_unfair_lock_unlock(lock)
         os_unfair_lock_unlock(decoderLock)
@@ -127,16 +130,26 @@ final class AudioRenderer {
 
     // MARK: Data path
 
-    func decodeAndPlay(_ data: UnsafePointer<CChar>, _ length: Int32) {
-        guard playLocally, length > 0 else { return }
+    /// `data` is nil (length 0) when moonlight reports a lost packet; Opus then synthesizes the
+    /// missing slice (packet-loss concealment) so the sound stays smooth instead of clicking.
+    /// (Force-unwrapping that nil was the crash when audio played over busy Wi-Fi.)
+    func decodeAndPlay(_ data: UnsafePointer<CChar>?, _ length: Int32) {
+        guard playLocally else { return }
         os_unfair_lock_lock(decoderLock)
         guard let decoder else {
             os_unfair_lock_unlock(decoderLock)
             return
         }
         let ch = channels
-        let n = data.withMemoryRebound(to: UInt8.self, capacity: Int(length)) { p in
-            scratch.withUnsafeMutableBufferPointer { opus_multistream_decode_float(decoder, p, length, $0.baseAddress!, 5760, 0) }
+        let n: Int32
+        if let data, length > 0 {
+            n = data.withMemoryRebound(to: UInt8.self, capacity: Int(length)) { p in
+                scratch.withUnsafeMutableBufferPointer { opus_multistream_decode_float(decoder, p, length, $0.baseAddress!, 5760, 0) }
+            }
+        } else {
+            lostPackets += 1
+            let frame = Int32(max(120, min(samplesPerFrame, 5760)))
+            n = scratch.withUnsafeMutableBufferPointer { opus_multistream_decode_float(decoder, nil, 0, $0.baseAddress!, frame, 0) }
         }
         guard n > 0 else {
             os_unfair_lock_unlock(decoderLock)

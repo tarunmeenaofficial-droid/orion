@@ -64,7 +64,8 @@ final class StreamEngine {
         }
         cb.audioCleanup = { ctx in Unmanaged<StreamEngine>.fromOpaque(ctx!).takeUnretainedValue().audio.cleanup() }
         cb.audioSample = { ctx, data, len in
-            Unmanaged<StreamEngine>.fromOpaque(ctx!).takeUnretainedValue().audio.decodeAndPlay(data!, len)
+            // data is NULL when a packet was lost on Wi-Fi: the decoder then conceals the gap.
+            Unmanaged<StreamEngine>.fromOpaque(ctx!).takeUnretainedValue().audio.decodeAndPlay(data, len)
         }
         cb.stageFailed = { ctx, stage, err in
             let me = Unmanaged<StreamEngine>.fromOpaque(ctx!).takeUnretainedValue()

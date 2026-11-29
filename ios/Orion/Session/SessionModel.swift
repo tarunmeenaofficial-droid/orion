@@ -259,7 +259,7 @@ final class SessionModel {
                 let mb = RunHealth.footprintMB()
                 RunHealth.mark(streaming: true, memoryMB: mb)
                 if abs(mb - lastLogged) >= 40 {
-                    Log.info("health: memory \(mb) MB, video \(Int(StreamEngine.shared.video.measuredFps)) fps, dropped \(StreamEngine.shared.video.droppedFrames), audio underruns \(StreamEngine.shared.audio.underruns)")
+                    Log.info("health: memory \(mb) MB, video \(Int(StreamEngine.shared.video.measuredFps)) fps, dropped \(StreamEngine.shared.video.droppedFrames), audio underruns \(StreamEngine.shared.audio.underruns), lost packets \(StreamEngine.shared.audio.lostPackets)")
                     lastLogged = mb
                 }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
