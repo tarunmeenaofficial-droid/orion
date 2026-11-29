@@ -84,12 +84,21 @@ final class PairingModel {
                 do {
                     connected = try await AgentClient.connect(host: a, port: inv.port, fingerprint: inv.fingerprint, role: .pairing, timeout: 4)
                     break
+                } catch let e as AgentError where e.code == AgentError.localNetworkDenied.code {
+                    // First run: give the user time to answer iOS's Local Network prompt, then continue.
+                    step = .connecting("Tap Allow when iPhone asks to find devices on your network…")
+                    do {
+                        connected = try await AgentClient.connect(host: a, port: inv.port, fingerprint: inv.fingerprint, role: .pairing, timeout: 30)
+                        break
+                    } catch { lastErr = error }
                 } catch { lastErr = error }
+                try Task.checkCancellation()
             }
             guard let c = connected, let agentFp = c.observedFingerprint else { throw lastErr }
             client = c
             let deviceName = SessionModel.deviceName
 
+            let timedOut = Flag()
             // Wait for the PC's decision (pair.ok / error arrive as events after pair.pending).
             let decision = AsyncThrowingStream<[String: Any], Error> { cont in
                 c.onEvent = { h, _ in
@@ -97,7 +106,11 @@ final class PairingModel {
                     if t == "pair.ok" { cont.yield(h); cont.finish() }
                     if t == "error" { cont.finish(throwing: AgentError(code: "auth", message: h["message"] as? String ?? "Declined on the PC.")) }
                 }
-                c.onClose = { _ in cont.finish(throwing: AgentError(code: "closed", message: "The PC closed the pairing connection.")) }
+                c.onClose = { _ in
+                    cont.finish(throwing: AgentError(code: "closed", message: timedOut.value
+                        ? "Pairing wasn't confirmed on the PC in time. Open the pairing window on the PC and try again."
+                        : "The PC closed the pairing connection. Open the pairing window on the PC and try again."))
+                }
             }
             let pending = try await c.call("pair.request", ["nonce": inv.nonce, "deviceName": deviceName, "deviceId": identity.uniqueId],
                                            timeout: 10)
@@ -109,7 +122,12 @@ final class PairingModel {
             step = .confirm(sas)
 
             var ok: [String: Any]?
-            let timeout = Task { try? await Task.sleep(nanoseconds: 75_000_000_000); c.close() }
+            let timeout = Task {
+                try? await Task.sleep(nanoseconds: 75_000_000_000)
+                guard !Task.isCancelled else { return }
+                timedOut.value = true
+                c.close()
+            }
             for try await h in decision { ok = h }
             timeout.cancel()
             guard let ok, let pin = ok["sunshinePin"] as? String, let hostId = ok["hostId"] as? String else {
@@ -122,14 +140,25 @@ final class PairingModel {
             client = nil
 
             // Sunshine pairing with the PIN the agent is entering for us right now.
+            // The PC already trusts this iPhone at this point, so a hiccup here must not undo pairing:
+            // if it fails, the stream is re-paired automatically over the trusted channel on connect.
             let http = SunshineHTTP(host: ip, httpPort: 47989, httpsPort: 47984, pinnedCert: nil, identity: identity)
-            let result = try await MoonlightPairing.pair(http: http, pin: pin, deviceName: deviceName, identity: identity)
+            var sunshineCert: Data?
+            do {
+                sunshineCert = try await MoonlightPairing.pair(http: http, pin: pin, deviceName: deviceName, identity: identity).serverCertDER
+            } catch is CancellationError {
+                http.invalidate()
+                throw CancellationError()
+            } catch {
+                Log.warn("Sunshine pairing deferred: \(error.localizedDescription)")
+            }
             http.invalidate()
+            try Task.checkCancellation()
 
             var addresses = inv.addresses
             if !addresses.contains(ip) { addresses.insert(ip, at: 0) }
             let host = SavedHost(id: hostId, name: hostName, agentFingerprint: agentFp, agentPort: inv.port, addresses: addresses,
-                                 tailscaleName: nil, sunshineCertDER: result.serverCertDER)
+                                 tailscaleName: nil, sunshineCertDER: sunshineCert)
             Haptics.success()
             SessionModel.shared.hostPaired(host)
             step = .scan
@@ -139,9 +168,27 @@ final class PairingModel {
             client?.close()
             client = nil
             Haptics.warning()
-            step = .failed(error.localizedDescription)
+            Log.warn("pairing failed: \(error)")
+            step = .failed(PairingModel.friendly(error))
         }
     }
+
+    /// Turns protocol-level errors into instructions the user can act on.
+    nonisolated static func friendly(_ error: Error) -> String {
+        if let e = error as? AgentError {
+            let m = e.message.lowercased()
+            if m.contains("not paired") {
+                return "The pairing window on the PC is closed. Open Orion on the PC (tray icon › Pair new device) and scan the new code."
+            }
+            if m.contains("invalid or expired") {
+                return "This pairing code has expired or was already used. Show a new code on the PC and scan it again."
+            }
+            if m.contains("declined") { return "Pairing was declined on the PC." }
+        }
+        return error.localizedDescription
+    }
+
+    private final class Flag: @unchecked Sendable { var value = false }
 
     /// Must match crypto::pairingSas in the agent.
     nonisolated static func sas(agentFp: String, clientFp: String, nonce: String) -> String {

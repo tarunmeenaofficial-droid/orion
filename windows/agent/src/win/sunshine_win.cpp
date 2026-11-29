@@ -113,31 +113,42 @@ json SunshineClient::info() {
     return j;
 }
 
+// Sunshine only accepts a PIN while the phone's /pair?phrase=getservercert request is waiting, and the
+// phone sends that request a moment *after* it receives pair.ok. So keep offering the PIN until Sunshine
+// confirms it (status true) instead of firing once and hoping the timing works out.
+static bool pinAccepted(int status, const std::string& body) {
+    if (status != 200) return false;
+    json j = json::parse(body, nullptr, false);
+    if (!j.is_object() || !j.contains("status")) return false;
+    const json& st = j["status"];
+    return st.is_boolean() ? st.get<bool>() : st.is_string() && st.get<std::string>() == "true";
+}
+
 void SunshineClient::approvePairingAsync(const std::string& deviceName, const std::string& pin) {
     std::thread([this, deviceName, pin] {
         uint64_t deadline = monotonicMs() + 90000;
+        int lastStatus = 0;
         while (monotonicMs() < deadline) {
-            Resp r = request(L"GET", L"/api/pin");
-            if (r.status == 404 || r.status == 405) {
-                // Older Sunshine: no pending-pairing list; the PIN is accepted while a request waits.
-                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-                Resp p = request(L"POST", L"/api/pin", json{{"pin", pin}, {"name", deviceName}}.dump(), csrfToken());
-                OLOGI("sunshine legacy PIN submit -> HTTP %d", p.status);
+            json body{{"pin", pin}, {"name", deviceName}};
+            // Newer Sunshine lists pending pairings; target ours explicitly when it does.
+            Resp list = request(L"GET", L"/api/pin");
+            json lj = json::parse(list.body, nullptr, false);
+            if (list.status == 200 && lj.is_object())
+                for (auto& pp : lj.value("pairings", json::array()))
+                    if (pp.is_object() && pp.value("name", "") == deviceName) body["pairing_id"] = pp.value("id", "");
+            Resp p = request(L"POST", L"/api/pin", body.dump(), csrfToken());
+            lastStatus = p.status;
+            if (pinAccepted(p.status, p.body)) {
+                OLOGI("sunshine accepted pairing PIN for '%s'", deviceName.c_str());
                 return;
             }
-            json j = json::parse(r.body, nullptr, false);
-            if (r.status == 200 && j.is_object()) {
-                for (auto& pp : j.value("pairings", json::array())) {
-                    if (pp.value("name", "") != deviceName) continue;
-                    json body{{"pin", pin}, {"name", deviceName}, {"pairing_id", pp.value("id", "")}};
-                    Resp p = request(L"POST", L"/api/pin", body.dump(), csrfToken());
-                    OLOGI("sunshine PIN submit for pending pairing -> HTTP %d", p.status);
-                    return;
-                }
+            if (p.status == 401 || p.status == -2) {
+                OLOGE("sunshine PIN submit not authorized (HTTP %d) - re-run install.ps1 to repair Sunshine credentials", p.status);
+                return;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
         }
-        OLOGW("no Moonlight pairing request from '%s' arrived within 90 s", deviceName.c_str());
+        OLOGW("sunshine did not accept the pairing PIN for '%s' within 90 s (last HTTP %d)", deviceName.c_str(), lastStatus);
     }).detach();
 }
 

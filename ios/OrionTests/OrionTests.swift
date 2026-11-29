@@ -1,4 +1,6 @@
 import CoreGraphics
+import Network
+import Security
 import XCTest
 @testable import Orion
 
@@ -114,5 +116,89 @@ final class InputTests: XCTestCase {
         XCTAssertEqual(VK.letter("c"), 0x43)
         XCTAssertEqual(VK.f(12), 0x7B)
         XCTAssertNil(VK.letter("/"))
+    }
+}
+
+final class IdentityTests: XCTestCase {
+    func testSecureStoreRoundTrip() throws {
+        let k = "test.\(UUID().uuidString)"
+        try SecureStore.set(Data([1, 2, 3]), for: k)
+        XCTAssertEqual(SecureStore.get(k), Data([1, 2, 3]))
+        try SecureStore.set(Data([4]), for: k)  // overwrite in place
+        XCTAssertEqual(SecureStore.get(k), Data([4]))
+        SecureStore.delete(k)
+        XCTAssertNil(SecureStore.get(k))
+        // Visible in CI logs: which storage path this build actually uses.
+        print("Keychain probe status:", Keychain.set(Data([1]), for: "test.probe"))
+        Keychain.delete("test.probe")
+    }
+
+    func testClientIdentityIsUsable() throws {
+        let id = try ClientIdentity.shared()
+        XCTAssertEqual(id.fingerprint.count, 64)
+        XCTAssertEqual(id.uniqueId.count, 16)
+        var cert: SecCertificate?
+        XCTAssertEqual(SecIdentityCopyCertificate(id.secIdentity, &cert), errSecSuccess)
+        XCTAssertEqual(cert.map { SecCertificateCopyData($0) as Data }, id.certDER)
+        var key: SecKey?
+        XCTAssertEqual(SecIdentityCopyPrivateKey(id.secIdentity, &key), errSecSuccess)
+        let privateKey = try XCTUnwrap(key)
+        let msg = Data("orion".utf8)
+        var err: Unmanaged<CFError>?
+        let sig = SecKeyCreateSignature(privateKey, .rsaSignatureMessagePKCS1v15SHA256, msg as CFData, &err) as Data?
+        XCTAssertNotNil(sig)
+        XCTAssertEqual(sig, id.sign(msg))  // PKCS#1 v1.5 is deterministic: iOS and mbedtls must agree
+        XCTAssertNoThrow(try ClientIdentity.makeSecIdentity(cert: id.certDER, key: id.keyDER))
+        XCTAssertTrue(try ClientIdentity.shared() === id)
+    }
+
+    /// The identity must work for mutual TLS (what the Orion Agent requires), not just exist.
+    func testMutualTLSLoopback() throws {
+        let id = try ClientIdentity.shared()
+        let q = DispatchQueue(label: "test.tls")
+        let serverTLS = NWProtocolTLS.Options()
+        let so = serverTLS.securityProtocolOptions
+        sec_protocol_options_set_local_identity(so, try XCTUnwrap(sec_identity_create(id.secIdentity)))
+        sec_protocol_options_set_peer_authentication_required(so, true)
+        let sawClientCert = expectation(description: "server received the client certificate")
+        sawClientCert.assertForOverFulfill = false
+        sec_protocol_options_set_verify_block(so, { _, trust, complete in
+            let t = sec_trust_copy_ref(trust).takeRetainedValue()
+            if let chain = SecTrustCopyCertificateChain(t) as? [SecCertificate], let leaf = chain.first,
+               SecCertificateCopyData(leaf) as Data == id.certDER {
+                sawClientCert.fulfill()
+            }
+            complete(true)
+        }, q)
+        let listener = try NWListener(using: NWParameters(tls: serverTLS), on: .any)
+        listener.newConnectionHandler = { c in
+            c.start(queue: q)
+            c.receive(minimumIncompleteLength: 1, maximumLength: 16) { _, _, _, _ in }
+        }
+        let listening = expectation(description: "listener ready")
+        listening.assertForOverFulfill = false
+        listener.stateUpdateHandler = { state in if case .ready = state { listening.fulfill() } }
+        listener.start(queue: q)
+        wait(for: [listening], timeout: 5)
+        let port = try XCTUnwrap(listener.port)
+
+        let clientTLS = NWProtocolTLS.Options()
+        let co = clientTLS.securityProtocolOptions
+        sec_protocol_options_set_local_identity(co, try XCTUnwrap(sec_identity_create(id.secIdentity)))
+        sec_protocol_options_set_verify_block(co, { _, _, complete in complete(true) }, q)
+        let conn = NWConnection(host: "127.0.0.1", port: port, using: NWParameters(tls: clientTLS))
+        let connected = expectation(description: "client TLS ready")
+        connected.assertForOverFulfill = false
+        conn.stateUpdateHandler = { state in if case .ready = state { connected.fulfill() } }
+        conn.start(queue: q)
+        wait(for: [connected, sawClientCert], timeout: 10)
+        conn.cancel()
+        listener.cancel()
+    }
+
+    func testFriendlyPairingErrors() {
+        XCTAssertTrue(PairingModel.friendly(AgentError(code: "auth", message: "device not paired")).contains("pairing window"))
+        XCTAssertTrue(PairingModel.friendly(AgentError(code: "auth", message: "pairing code invalid or expired")).contains("expired"))
+        XCTAssertTrue(IdentityError.storage(-34018).localizedDescription.contains("-34018"))
     }
 }

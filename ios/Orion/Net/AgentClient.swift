@@ -11,6 +11,8 @@ struct AgentError: Error, LocalizedError, Equatable {
     static let timeout = AgentError(code: "timeout", message: "The PC did not respond in time.")
     static let closed = AgentError(code: "closed", message: "The connection to the PC was closed.")
     static let pinMismatch = AgentError(code: "pin", message: "This PC's security certificate does not match the paired PC.")
+    static let localNetworkDenied = AgentError(code: "localNetworkDenied",
+                                               message: "Local Network access is off for Orion (Settings › Privacy & Security › Local Network).")
 }
 
 private final class FingerprintBox { var value: String? }
@@ -111,6 +113,7 @@ final class AgentClient {
     private func start(timeout: TimeInterval) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             var resumed = false
+            var blockedByPermission = false
             func finish(_ r: Result<Void, Error>) {
                 guard !resumed else { return }
                 resumed = true
@@ -125,6 +128,10 @@ final class AgentClient {
                     }
                     self.receiveLoop()
                     finish(.success(()))
+                case .waiting(let e) where AgentClient.map(e).code == AgentError.localNetworkDenied.code:
+                    // iOS may be showing the Local Network prompt right now; the connection continues
+                    // by itself once the user taps Allow, so keep waiting until the timeout.
+                    blockedByPermission = true
                 case .failed(let e), .waiting(let e):
                     if case .tls = e, self.expectedFingerprint != nil, self.observedFingerprint != nil,
                        self.observedFingerprint != self.expectedFingerprint {
@@ -142,8 +149,9 @@ final class AgentClient {
             conn.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 if !resumed {
-                    finish(.failure(AgentError.timeout))
-                    self?.shutdown(AgentError.timeout)
+                    let e = blockedByPermission ? AgentError.localNetworkDenied : AgentError.timeout
+                    finish(.failure(e))
+                    self?.shutdown(e)
                 }
             }
         }
@@ -161,7 +169,7 @@ final class AgentClient {
             return AgentError(code: "tls", message: "Secure connection failed.")
         default:
             if "\(e)".contains("PolicyDenied") || "\(e)".contains("-65570") {
-                return AgentError(code: "localNetworkDenied", message: "Local Network access is off for Orion (Settings › Privacy › Local Network).")
+                return AgentError.localNetworkDenied
             }
             return AgentError(code: "network", message: e.localizedDescription)
         }

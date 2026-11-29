@@ -313,6 +313,7 @@ final class SessionModel {
         let pin = String(format: "%04d", Int.random(in: 0...9999))
         _ = try await agent.call("sunshine.pair", ["pin": pin])
         let http = SunshineHTTP(host: ip, httpPort: h.sunshineHttpPort, httpsPort: h.sunshineHttpsPort, pinnedCert: nil, identity: identity)
+        defer { http.invalidate() }
         let result = try await MoonlightPairing.pair(http: http, pin: pin, deviceName: SessionModel.deviceName, identity: identity)
         var updated = h
         updated.sunshineCertDER = result.serverCertDER

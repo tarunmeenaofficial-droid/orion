@@ -1,38 +1,127 @@
 import Foundation
 import Security
 
-/// Minimal Keychain wrapper. Items are device-only and available after first unlock so
+/// Low-level Keychain access. Items are device-only and available after first unlock so
 /// auto-connect works when the app is reopened, but never sync to iCloud or other devices.
+/// Every call returns the real OSStatus so failures can be reported instead of guessed.
 enum Keychain {
     private static let service = "app.orion.remote"
 
-    static func set(_ data: Data, for key: String) -> Bool {
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                   kSecAttrService as String: service,
-                                   kSecAttrAccount as String: key]
-        SecItemDelete(base as CFDictionary)
-        var add = base
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    private static func base(_ key: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: key]
     }
 
-    static func get(_ key: String) -> Data? {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrService as String: service,
-                                kSecAttrAccount as String: key,
-                                kSecReturnData as String: true,
-                                kSecMatchLimit as String: kSecMatchLimitOne]
+    /// Adds the item, or updates it in place if it already exists.
+    @discardableResult
+    static func set(_ data: Data, for key: String) -> OSStatus {
+        var add = base(key)
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        var status = SecItemAdd(add as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let update: [String: Any] = [kSecValueData as String: data,
+                                         kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+            status = SecItemUpdate(base(key) as CFDictionary, update as CFDictionary)
+            if status != errSecSuccess {
+                // An old item with incompatible attributes: replace it.
+                SecItemDelete(base(key) as CFDictionary)
+                status = SecItemAdd(add as CFDictionary, nil)
+            }
+        }
+        return status
+    }
+
+    static func get(_ key: String) -> (data: Data?, status: OSStatus) {
+        var q = base(key)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
-        return out as? Data
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        return (status == errSecSuccess ? out as? Data : nil, status)
     }
 
     static func delete(_ key: String) {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                kSecAttrService as String: service,
-                                kSecAttrAccount as String: key]
-        SecItemDelete(q as CFDictionary)
+        SecItemDelete(base(key) as CFDictionary)
+    }
+
+    static func describe(_ status: OSStatus) -> String {
+        switch status {
+        case errSecMissingEntitlement: return "app signing is missing Keychain access"
+        case errSecInteractionNotAllowed: return "iPhone is locked"
+        case errSecDuplicateItem: return "duplicate item"
+        case errSecNotAvailable: return "Keychain not available"
+        default: return (SecCopyErrorMessageString(status, nil) as String?) ?? "unknown"
+        }
+    }
+}
+
+/// Where Orion keeps secrets (its key pair, paired PCs). Uses the Keychain; if the Keychain refuses
+/// (e.g. a sideloaded build signed without Keychain entitlements, error -34018), it falls back to a
+/// file protected by iOS Data Protection (encrypted until first unlock, excluded from backups) so
+/// pairing never dead-ends.
+enum SecureStore {
+    struct Failure: Error, LocalizedError {
+        let status: OSStatus
+        var errorDescription: String? { "Secure storage failed (error \(status): \(Keychain.describe(status)))." }
+    }
+
+    private static let lock = NSLock()
+
+    private static var folder: URL? {
+        guard let base = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                      appropriateFor: nil, create: true) else { return nil }
+        var dir = base.appendingPathComponent("Orion/Secure", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                     attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            var rv = URLResourceValues()
+            rv.isExcludedFromBackup = true
+            try? dir.setResourceValues(rv)
+        }
+        return dir
+    }
+
+    private static func fileURL(_ key: String) -> URL? {
+        let safe = String(key.map { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" ? $0 : "_" })
+        return folder?.appendingPathComponent(safe + ".bin")
+    }
+
+    /// Saves `data`. Throws only if both the Keychain and the protected file fail.
+    static func set(_ data: Data, for key: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let status = Keychain.set(data, for: key)
+        if status == errSecSuccess {
+            if let url = fileURL(key) { try? FileManager.default.removeItem(at: url) }
+            return
+        }
+        Log.warn("Keychain save '\(key)' failed (\(status): \(Keychain.describe(status))); using protected file")
+        guard let url = fileURL(key) else { throw Failure(status: status) }
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            Log.error("protected file save '\(key)' failed: \(error.localizedDescription)")
+            throw Failure(status: status)
+        }
+    }
+
+    static func get(_ key: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        let r = Keychain.get(key)
+        if let d = r.data { return d }
+        if r.status != errSecItemNotFound { Log.warn("Keychain read '\(key)' failed (\(r.status))") }
+        guard let url = fileURL(key) else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    static func delete(_ key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        Keychain.delete(key)
+        if let url = fileURL(key) { try? FileManager.default.removeItem(at: url) }
     }
 }
 

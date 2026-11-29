@@ -32,19 +32,26 @@ enum HostStore {
     private static let key = "hosts.v1"
 
     static func all() -> [SavedHost] {
-        guard let d = Keychain.get(key), let hosts = try? JSONDecoder().decode([SavedHost].self, from: d) else { return [] }
+        guard let d = SecureStore.get(key), let hosts = try? JSONDecoder().decode([SavedHost].self, from: d) else { return [] }
         return hosts
     }
 
     static func save(_ host: SavedHost) {
         var hosts = all().filter { $0.id != host.id }
         hosts.insert(host, at: 0)
-        if let d = try? JSONEncoder().encode(hosts) { _ = Keychain.set(d, for: key) }
+        write(hosts)
     }
 
     static func remove(id: String) {
-        let hosts = all().filter { $0.id != id }
-        if let d = try? JSONEncoder().encode(hosts) { _ = Keychain.set(d, for: key) }
+        write(all().filter { $0.id != id })
+    }
+
+    private static func write(_ hosts: [SavedHost]) {
+        do {
+            try SecureStore.set(try JSONEncoder().encode(hosts), for: key)
+        } catch {
+            Log.error("could not save paired PCs: \(error.localizedDescription)")
+        }
     }
 
     static var primary: SavedHost? { all().first }
