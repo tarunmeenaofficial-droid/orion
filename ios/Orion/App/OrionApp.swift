@@ -43,5 +43,11 @@ struct RootView: View {
         }
         .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeOut(duration: 0.2), value: session.screen)
         .task { await session.launch() }
+        .onOpenURL { url in
+            // QR scanned with the iPhone Camera app: orion://pair?... opens Orion straight into pairing.
+            guard url.scheme == "orion", url.host == "pair" else { return }
+            session.pendingPairURL = url.absoluteString
+            session.screen = .pairing
+        }
     }
 }

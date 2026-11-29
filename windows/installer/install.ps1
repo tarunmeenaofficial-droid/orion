@@ -7,11 +7,19 @@
 #>
 param([switch]$Quiet)
 $ErrorActionPreference = 'Stop'
+# Keep the window open on any error so the message can be read.
+trap {
+    Write-Host ""
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "At: $($_.InvocationInfo.PositionMessage)" -ForegroundColor DarkGray
+    Read-Host "Press Enter to close"
+    exit 1
+}
 
 # --- elevate (needed for the service, firewall and Program Files) -----------------------
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $(if($Quiet){'-Quiet'})"
+    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -NoExit -ExecutionPolicy Bypass -File `"$PSCommandPath`" $(if($Quiet){'-Quiet'})"
     exit
 }
 
@@ -99,3 +107,4 @@ Start-Sleep -Seconds 2
 Write-Host ""
 Write-Host "Done. Scan the QR code with Orion on your iPhone." -ForegroundColor Green
 Write-Host "Tray menu: right-click the Orion icon. Emergency display restore: Ctrl+Alt+Shift+F12."
+if (-not $Quiet) { Read-Host "Press Enter to close" }

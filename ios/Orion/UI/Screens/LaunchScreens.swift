@@ -262,6 +262,12 @@ struct PairingView: View {
             .background(Theme.background)
             .navigationTitle("Pair new device")
             .navigationBarTitleDisplayMode(.inline)
+            .task(id: session.pendingPairURL) {
+                if let link = session.pendingPairURL {
+                    session.pendingPairURL = nil
+                    model.scanned(link)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") {

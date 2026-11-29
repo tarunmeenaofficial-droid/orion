@@ -56,6 +56,8 @@ final class SessionModel {
     var drawerOpen = false
     var sheet: SheetKind?
     var lastError: String?
+    /// Pairing link opened from the Camera app; consumed by PairingView.
+    var pendingPairURL: String?
 
     // Host state mirrored from agent events (real values only).
     var hostName: String { host?.name ?? "PC" }
