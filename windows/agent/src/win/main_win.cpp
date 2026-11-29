@@ -151,13 +151,13 @@ LRESULT CALLBACK PairProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DeleteObject(bg);
             SetBkMode(dc, TRANSPARENT);
             HFONT big = CreateFontW(-26, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-            HFONT small = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            HFONT smallFont = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             HFONT mono = CreateFontW(-28, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
             SelectObject(dc, big);
             SetTextColor(dc, RGB(242, 244, 248));
             RECT t{24, 20, rc.right - 24, 60};
             DrawTextW(dc, L"Pair your iPhone", -1, &t, DT_LEFT);
-            SelectObject(dc, small);
+            SelectObject(dc, smallFont);
             SetTextColor(dc, RGB(165, 175, 190));
             RECT t2{24, 58, rc.right - 24, 100};
             DrawTextW(dc, L"Open Orion on your iPhone and scan this code.", -1, &t2, DT_LEFT | DT_WORDBREAK);
@@ -184,7 +184,7 @@ LRESULT CALLBACK PairProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(dc, RGB(242, 244, 248));
             RECT t4{24, y + 26, rc.right - 24, y + 62};
             DrawTextW(dc, widen(g_pairInfo.manualCode).c_str(), -1, &t4, DT_LEFT);
-            SelectObject(dc, small);
+            SelectObject(dc, smallFont);
             std::wstring addrs;
             for (auto& a : g_pairInfo.addresses) addrs += (addrs.empty() ? L"" : L"   ") + widen(a);
             SetTextColor(dc, RGB(165, 175, 190));
@@ -197,7 +197,7 @@ LRESULT CALLBACK PairProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             RECT t6{24, y + 112, rc.right - 24, y + 150};
             DrawTextW(dc, status.c_str(), -1, &t6, DT_LEFT | DT_WORDBREAK);
             DeleteObject(big);
-            DeleteObject(small);
+            DeleteObject(smallFont);
             DeleteObject(mono);
             EndPaint(h, &ps);
             return 0;
