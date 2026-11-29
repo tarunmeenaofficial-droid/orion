@@ -156,19 +156,32 @@ final class StreamView: UIView, UIGestureRecognizerDelegate {
 }
 
 /// SwiftUI host for the shared StreamView. Re-parents the single view instead of creating a new one.
+/// During a mode switch SwiftUI briefly keeps the old host alive next to the new one; only the newest
+/// host owns the view, so the two never fight over it (which left the picture in the hidden copy).
 struct StreamViewHost: UIViewRepresentable {
     var touchInput: Bool
+
+    final class Coordinator {}
+    private static weak var owner: Coordinator?
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
         container.backgroundColor = .black
+        StreamViewHost.owner = context.coordinator
         attach(to: container)
         return container
     }
 
     func updateUIView(_ container: UIView, context: Context) {
+        guard StreamViewHost.owner === context.coordinator else { return }
         StreamView.shared.touchInputEnabled = touchInput
         if StreamView.shared.superview !== container { attach(to: container) }
+    }
+
+    static func dismantleUIView(_ container: UIView, coordinator: Coordinator) {
+        if StreamView.shared.superview === container, owner === coordinator { StreamView.shared.removeFromSuperview() }
     }
 
     private func attach(to container: UIView) {
