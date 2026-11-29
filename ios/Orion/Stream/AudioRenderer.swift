@@ -84,7 +84,7 @@ final class AudioRenderer {
     func decodeAndPlay(_ data: UnsafePointer<CChar>, _ length: Int32) {
         guard playLocally, let decoder else { return }
         let n = data.withMemoryRebound(to: UInt8.self, capacity: Int(length)) { p in
-            scratch.withUnsafeMutableBufferPointer { opus_multistream_decode_float(decoder, p, length, $0.baseAddress, 5760, 0) }
+            scratch.withUnsafeMutableBufferPointer { opus_multistream_decode_float(decoder, p, length, $0.baseAddress!, 5760, 0) }
         }
         guard n > 0 else { return }
         let total = Int(n) * channels

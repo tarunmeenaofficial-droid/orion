@@ -565,8 +565,8 @@ struct PrivacyState {
 struct DisplayInfo: Identifiable, Equatable {
     let id: String
     let name: String
-    let internal: Bool
-    let virtual: Bool
+    let isInternal: Bool
+    let isVirtual: Bool
     let active: Bool
     let width: Int, height: Int, refreshHz: Int
     let modes: [Mode]
@@ -587,7 +587,7 @@ struct DisplayState {
                     DisplayInfo.Mode(w: $0["w"] as? Int ?? 0, h: $0["h"] as? Int ?? 0, hz: $0["hz"] as? Int ?? 0)
                 }
                 return DisplayInfo(id: d["id"] as? String ?? UUID().uuidString, name: d["name"] as? String ?? "Display",
-                                   internal: d["internal"] as? Bool ?? false, virtual: d["virtual"] as? Bool ?? false,
+                                   isInternal: d["internal"] as? Bool ?? false, isVirtual: d["virtual"] as? Bool ?? false,
                                    active: d["active"] as? Bool ?? false, width: d["width"] as? Int ?? 0,
                                    height: d["height"] as? Int ?? 0, refreshHz: d["refreshHz"] as? Int ?? 0, modes: modes)
             }

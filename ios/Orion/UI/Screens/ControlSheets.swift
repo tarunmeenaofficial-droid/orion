@@ -137,7 +137,10 @@ struct AddShortcutView: View {
     init(onSave: @escaping (Shortcut) -> Void) { self.onSave = onSave }
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
-    @State private var ctrl = false, alt = false, shift = false, win = false
+    @State private var ctrl = false
+    @State private var alt = false
+    @State private var shift = false
+    @State private var win = false
     @State private var key = "A"
     private let keys: [(String, UInt8)] = {
         var k: [(String, UInt8)] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".map { (String($0), VK.letter($0)!) }
@@ -333,7 +336,7 @@ struct DisplayView: View {
                     ForEach(session.display.displays) { d in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
-                                Image(systemName: d.internal ? "laptopcomputer" : (d.virtual ? "rectangle.dashed" : "display"))
+                                Image(systemName: d.isInternal ? "laptopcomputer" : (d.isVirtual ? "rectangle.dashed" : "display"))
                                 Text(d.name).foregroundStyle(Theme.text)
                                 Spacer()
                                 Text(d.active ? "Active" : "Off").font(.footnote).foregroundStyle(d.active ? Theme.green : Theme.muted)

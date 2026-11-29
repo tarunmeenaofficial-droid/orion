@@ -123,7 +123,7 @@ final class InputSender {
     func text(_ s: String) {
         guard enabled, !s.isEmpty else { return }
         var utf8 = Array(s.utf8)
-        utf8.withUnsafeMutableBufferPointer { p in
+        _ = utf8.withUnsafeMutableBufferPointer { p in
             p.baseAddress!.withMemoryRebound(to: CChar.self, capacity: p.count) { LiSendUtf8TextEvent($0, UInt32(p.count)) }
         }
     }

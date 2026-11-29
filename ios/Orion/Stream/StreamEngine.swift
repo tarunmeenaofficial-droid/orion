@@ -109,7 +109,7 @@ final class StreamEngine {
         if cfg.hevc && (cfg.codecSupport & Int32(SCM_HEVC)) != 0 { formats |= Int32(VIDEO_FORMAT_H265) }
         p.supportedVideoFormats = formats
         p.refreshRateX100 = Int32(UIScreen.main.maximumFramesPerSecond * 100)
-        withUnsafeMutableBytes(of: &p.riKey) { dst in cfg.riKey.prefix(16).copyBytes(to: dst) }
+        _ = withUnsafeMutableBytes(of: &p.riKey) { dst in cfg.riKey.prefix(16).copyBytes(to: dst) }
         p.riKeyId = cfg.riKeyId
         InputSender.shared.enabled = false
 

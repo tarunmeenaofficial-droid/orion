@@ -5,6 +5,9 @@ on:
   push:
     paths: ["ios/**", "third_party/**", ".github/workflows/ios.yml"]
   workflow_dispatch:
+defaults:
+  run:
+    shell: bash  # explicit bash => -eo pipefail, so xcodebuild errors fail the job
 jobs:
   build:
     runs-on: macos-15
@@ -20,12 +23,12 @@ jobs:
           cd ios
           xcodebuild test -project Orion.xcodeproj -scheme Orion \
             -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
-            CODE_SIGNING_ALLOWED=NO | xcbeautify || exit ${PIPESTATUS[0]}
+            CODE_SIGNING_ALLOWED=NO | xcbeautify --renderer github-actions
       - name: Build for device (unsigned)
         run: |
           cd ios
           xcodebuild build -project Orion.xcodeproj -scheme Orion -configuration Release -sdk iphoneos \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" | xcbeautify || exit ${PIPESTATUS[0]}
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" | xcbeautify --renderer github-actions
           mkdir -p Payload && cp -R build/Build/Products/Release-iphoneos/Orion.app Payload/
           zip -qry Orion-unsigned.ipa Payload
           ls -la Orion-unsigned.ipa
