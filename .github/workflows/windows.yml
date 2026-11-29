@@ -1,0 +1,41 @@
+# Builds and tests the Orion Agent: portable core tests on Linux (incl. sanitizers), MSVC build
+# on Windows, and packages the installer zip.
+name: Windows agent
+on:
+  push:
+    paths: ["windows/**", "tests/**", "third_party/**", "tools/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+jobs:
+  core-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y ninja-build
+      - name: Tests (release)
+        run: cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/tests && build/tests/agent_tests && build/tests/ios_native_tests
+      - name: Tests (ASan/UBSan)
+        run: cmake -S tests -B build/asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DORION_SANITIZE=ON && cmake --build build/asan && ORION_BIG_TEST_MB=64 build/asan/agent_tests
+  msvc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (MSVC, static CRT)
+        run: |
+          cmake -S windows/agent -B build/agent -A x64
+          cmake --build build/agent --config Release
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $exe = "build/agent/Release/OrionAgent.exe"
+          & $exe --set-sunshine-creds test test; if ($LASTEXITCODE -ne 0) { throw "CLI failed" }
+          Get-Item $exe | Format-List Name, Length
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/agent/Release/OrionAgent.exe, windows/installer/install.ps1, windows/installer/uninstall.ps1, windows/installer/README.txt dist/
+          Compress-Archive -Path dist/* -DestinationPath Orion-Windows.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orion-Windows
+          path: Orion-Windows.zip

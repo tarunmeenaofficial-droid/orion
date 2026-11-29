@@ -1,0 +1,93 @@
+# Orion Agent Protocol — version 1
+
+Transport: TLS 1.2/1.3 over TCP 47900 (mbedTLS server, Network.framework client).
+Server is authenticated by **certificate pinning** (SHA-256 of the DER cert, from the QR code).
+Client is authenticated by its **client certificate** fingerprint (must be in the trust store,
+except during an open pairing window).
+
+## Framing
+```
+uint32 BE  frameLength          (bytes after this field; max 16 MiB + 64 KiB)
+uint16 BE  headerLength         (max 64 KiB)
+byte[]     header               UTF-8 JSON object
+byte[]     body                 optional binary payload (frameLength - 2 - headerLength)
+```
+
+### Header envelope
+```json
+{ "v": 1, "t": "power.action", "id": 42, "re": 0, "sid": "a1b2…", "ts": 1732870000123, … }
+```
+| field | meaning |
+|---|---|
+| `v` | protocol version (1). Server rejects unknown major versions with `error{code:"version"}` |
+| `t` | message type |
+| `id` | client command ID (monotonic per connection). Server caches the last 256 results for idempotent replay |
+| `re` | on responses: the `id` being answered |
+| `sid` | per-connection epoch issued in `hello.ok`; state-changing commands must carry the epoch of the connection they are sent on, otherwise `stale` (a command replayed after a reconnect is never executed twice) |
+| `ts` | sender monotonic ms (diagnostics only, never used for security) |
+
+Responses: `{"t":"ok","re":id,…}` or `{"t":"error","re":id,"code":"…","message":"…"}`.
+Error codes: `version, auth, permission, invalid, unsupported, busy, not_found, io, no_space,
+checksum, stale, rate_limited, internal`.
+
+## Session
+| C→S | S→C | notes |
+|---|---|---|
+| `hello{role:"control"\|"files", app, appVersion, deviceId}` | `hello.ok{hostId, hostName, sid, agentVersion, caps[], perms[], sunshine{running, httpsPort, version}}` | first message; 5 s deadline |
+| `ping{}` | `pong{}` | every 5 s; server watchdog 20 s → session considered lost |
+
+Server events (`re` absent): `event.display` (topology changed), `event.privacy`,
+`event.audio`, `event.transfer`, `event.power` (`{action, state:"acknowledged"}`).
+
+## Pairing (only valid while the tray pairing window is open)
+`pair.request{nonce, deviceName, deviceId}` → `pair.pending{sas}` → (user clicks Allow on PC)
+→ `pair.ok{hostId, hostName, fingerprint, sunshinePin}` or `error{code:"auth"}`. Nonce single use, 120 s TTL,
+5 wrong codes close the window. The QR carries `n` (name), `id`, `a` (addresses), `p` (port), `fp` (agent cert
+SHA-256) and `k` (nonce) - never the Sunshine PIN, which is only sent after the PC user clicks Allow.
+`sunshine.pair{pin}` (trusted devices only) re-pairs the stream if Sunshine forgot the device (self-healing).
+`pair.revoke{}` removes the caller from the trust store and unpairs it from Sunshine.
+
+## Power  (permission `power`)
+`power.action{action: "lock"|"sleep"|"restart"|"shutdown"}` → `ok{acknowledged:true}`.
+Restart/shutdown never force-close apps (no `EWX_FORCE`); Windows may show its own
+"apps are blocking" screen. Acknowledgement ≠ completed state; the phone then observes the
+host going offline.
+
+## Display  (permission `display`)
+* `display.get{}` → `display.state{mode:"internal"|"clone"|"extend"|"external"|"unknown", displays:[{id, name, internal, active, primary, x, y, width, height, refreshHz, modes:[{w,h,hz}]}]}`
+* `display.set{mode}` → `ok{pending:true, rollbackInMs:15000}`; then client must send
+  `display.confirm{}` within 15 s or the agent rolls back automatically.
+* `display.mode{displayId, width, height, refreshHz}` → same two-phase commit.
+* Unsupported combinations (e.g. `external` with no external display) → `error{unsupported}`.
+
+## Privacy  (permission `display`)
+`privacy.get{}` → `privacy.state{supported, reason, active}`;
+`privacy.set{active}` → `privacy.state`. Restored automatically on session loss/agent exit.
+
+## Audio
+`audio.get{}` → `audio.state{device, volume (0-1), muted}`;
+`audio.set{volume?, muted?}` → `audio.state`. Routing (iPhone / laptop / both) is negotiated with
+Sunshine at stream launch (`localAudioPlayMode`) plus local mute on the phone.
+
+## Files  (permission `files`; use a dedicated connection)
+Upload (iPhone → PC):
+1. `file.offer{tid, name, size, sha256, mtime?, dest:"downloads"|"pictures"|"videos"|"documents"}`
+   → `file.accept{tid, offset}` (offset > 0 when resuming an existing `.orionpart` with same tid/size/hash)
+   or `error{no_space|invalid|permission}`.
+2. `file.chunk{tid, offset}` + body (≤ 1 MiB) → no response (flow control by TCP); server
+   validates `offset == expected`.
+3. `file.end{tid}` → `file.done{tid, path, sha256}` after the server's own SHA-256 matches,
+   else `error{checksum}` (temp file deleted).
+4. `file.cancel{tid}` deletes partial data; `file.pause` = client stops sending; resume = new `file.offer`.
+
+Download (PC → iPhone):
+* `file.list{dir:"downloads"|..., path?}` → `file.listing{entries:[{name, size, dir, mtime}]}`
+* `file.get{dest, path, offset}` → server streams `file.data{tid, offset}`+body … then
+  `file.eof{tid, size, sha256}`. Client verifies before moving the file into place.
+
+Paths are always relative to a whitelisted root; `..`, absolute paths, drive letters, ADS (`:`),
+reserved names (`CON`, `NUL`…), control chars and reparse points are rejected.
+
+## Limits
+Header ≤ 64 KiB, JSON depth ≤ 16, body ≤ 16 MiB, ≤ 200 control messages/s per connection,
+max 4 concurrent connections per trusted device, idle connection timeout 60 s.

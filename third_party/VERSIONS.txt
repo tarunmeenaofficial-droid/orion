@@ -1,0 +1,5 @@
+moonlight-common-c b618ef257573b49d779ed8bf47ff1f46deca7154
+mbedtls v3.6.5
+nlohmann/json 3220638
+nayuki QR-Code-generator 9a217d4
+alta/swift-opus 6f3cb6bd3ffed1fe5f06d00a962d5c191a50daf8 (SPM, fetched at iOS build time)

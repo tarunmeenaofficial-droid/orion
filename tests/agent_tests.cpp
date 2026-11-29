@@ -1,0 +1,560 @@
+// Orion Agent unit + integration tests (runs on Linux/macOS against the portable core and a
+// real TLS loopback server). Build: see tests/CMakeLists.txt. No external test framework.
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/error.h>
+#include <mbedtls/net_sockets.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/rsa.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <thread>
+
+#include "../windows/agent/src/core/agent.hpp"
+#include "../windows/agent/src/core/paths.hpp"
+#include "../windows/agent/src/posix/platform_posix.hpp"
+
+using namespace orion;
+namespace fs = std::filesystem;
+
+static int g_fail = 0, g_pass = 0;
+#define CHECK(cond)                                                                    \
+    do {                                                                               \
+        if (cond) g_pass++;                                                            \
+        else {                                                                         \
+            g_fail++;                                                                  \
+            std::cerr << "  FAIL " << __FILE__ << ":" << __LINE__ << "  " #cond "\n"; \
+        }                                                                              \
+    } while (0)
+
+// ---------------------------------------------------------------- memory stream
+struct MemStream : Stream {
+    Bytes buf;
+    size_t rd = 0;
+    bool readExact(uint8_t* p, size_t n) override {
+        if (buf.size() - rd < n) return false;
+        memcpy(p, buf.data() + rd, n);
+        rd += n;
+        return true;
+    }
+    bool writeAll(const uint8_t* p, size_t n) override {
+        buf.insert(buf.end(), p, p + n);
+        return true;
+    }
+    void close() override {}
+};
+
+// ---------------------------------------------------------------- TLS test client
+struct ClientIdentity {
+    std::string certPem, keyPem, fp;
+};
+
+static ClientIdentity makeRsaClientIdentity(const char* cn) {
+    // Mirrors the iPhone identity: RSA-2048 self-signed (same cert is used for Sunshine).
+    ClientIdentity id;
+    mbedtls_pk_context key;
+    mbedtls_x509write_cert crt;
+    mbedtls_pk_init(&key);
+    mbedtls_x509write_crt_init(&crt);
+    mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA));
+    mbedtls_rsa_gen_key(mbedtls_pk_rsa(key), crypto::rngCallback, nullptr, 2048, 65537);
+    unsigned char serial[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    std::string subj = std::string("CN=") + cn;
+    mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
+    mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
+    mbedtls_x509write_crt_set_subject_key(&crt, &key);
+    mbedtls_x509write_crt_set_issuer_key(&crt, &key);
+    mbedtls_x509write_crt_set_serial_raw(&crt, serial, sizeof serial);
+    mbedtls_x509write_crt_set_subject_name(&crt, subj.c_str());
+    mbedtls_x509write_crt_set_issuer_name(&crt, subj.c_str());
+    mbedtls_x509write_crt_set_validity(&crt, "20250101000000", "20450101000000");
+    std::vector<unsigned char> b(16384);
+    mbedtls_x509write_crt_pem(&crt, b.data(), b.size(), crypto::rngCallback, nullptr);
+    id.certPem = (char*)b.data();
+    mbedtls_pk_write_key_pem(&key, b.data(), b.size());
+    id.keyPem = (char*)b.data();
+    crypto::fingerprintOfPem(id.certPem, id.fp);
+    mbedtls_x509write_crt_free(&crt);
+    mbedtls_pk_free(&key);
+    return id;
+}
+
+struct PinCtx {
+    std::string expectedFp;
+    bool matched = false;
+};
+static int pinVerify(void* ctx, mbedtls_x509_crt* crt, int depth, uint32_t* flags) {
+    auto* pc = (PinCtx*)ctx;
+    if (depth == 0) {
+        pc->matched = toHex(crypto::sha256(crt->raw.p, crt->raw.len)) == pc->expectedFp;
+        *flags = pc->matched ? 0 : MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+    } else {
+        *flags = 0;
+    }
+    return 0;
+}
+
+class TestClient : public Stream {
+public:
+    mbedtls_net_context net;
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_x509_crt cert;
+    mbedtls_pk_context key;
+    PinCtx pin;
+    bool ok = false;
+    int64_t nextId = 1;
+    std::string sid;
+
+    TestClient(uint16_t port, const std::string& serverFp, const ClientIdentity* id, int tlsMax = 0) {
+        mbedtls_net_init(&net);
+        mbedtls_ssl_init(&ssl);
+        mbedtls_ssl_config_init(&conf);
+        mbedtls_x509_crt_init(&cert);
+        mbedtls_pk_init(&key);
+        pin.expectedFp = serverFp;
+        if (mbedtls_net_connect(&net, "127.0.0.1", std::to_string(port).c_str(), MBEDTLS_NET_PROTO_TCP)) return;
+        mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+        mbedtls_ssl_conf_rng(&conf, crypto::rngCallback, nullptr);
+        mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_verify(&conf, pinVerify, &pin);
+        mbedtls_ssl_conf_ca_chain(&conf, &cert, nullptr);  // any non-null chain; pinning decides
+        if (!tlsMax && getenv("ORION_TLS12")) tlsMax = MBEDTLS_SSL_VERSION_TLS1_2;
+        if (tlsMax) mbedtls_ssl_conf_max_tls_version(&conf, (mbedtls_ssl_protocol_version)tlsMax);
+        if (id) {
+            mbedtls_x509_crt_parse(&cert, (const unsigned char*)id->certPem.c_str(), id->certPem.size() + 1);
+            mbedtls_pk_parse_key(&key, (const unsigned char*)id->keyPem.c_str(), id->keyPem.size() + 1, nullptr, 0,
+                                 crypto::rngCallback, nullptr);
+            mbedtls_ssl_conf_own_cert(&conf, &cert, &key);
+        }
+        mbedtls_ssl_setup(&ssl, &conf);
+        mbedtls_ssl_set_hostname(&ssl, nullptr);  // identity is pinned by fingerprint, not by name
+        mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, nullptr);
+        int rc;
+        while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
+            if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) { char eb[128]; mbedtls_strerror(rc, eb, sizeof eb); if (getenv("ORION_TEST_VERBOSE")) std::cerr << "    client handshake: " << eb << " verify=" << mbedtls_ssl_get_verify_result(&ssl) << "\n"; return; }
+        }
+        ok = pin.matched;
+    }
+    ~TestClient() override {
+        mbedtls_ssl_close_notify(&ssl);
+        mbedtls_ssl_free(&ssl);
+        mbedtls_ssl_config_free(&conf);
+        mbedtls_x509_crt_free(&cert);
+        mbedtls_pk_free(&key);
+        mbedtls_net_free(&net);
+    }
+    bool readExact(uint8_t* p, size_t n) override {
+        while (n) {
+            int rc = mbedtls_ssl_read(&ssl, p, n);
+            if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
+            if (rc <= 0) return false;
+            p += rc;
+            n -= rc;
+        }
+        return true;
+    }
+    bool writeAll(const uint8_t* p, size_t n) override {
+        while (n) {
+            int rc = mbedtls_ssl_write(&ssl, p, n);
+            if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+            if (rc <= 0) return false;
+            p += rc;
+            n -= rc;
+        }
+        return true;
+    }
+    void close() override { mbedtls_ssl_close_notify(&ssl); }
+
+    json call(json h, const Bytes& body = {}) {
+        if (!h.contains("id")) h["id"] = nextId++;
+        if (!sid.empty() && !h.contains("sid")) h["sid"] = sid;
+        writeMessage(*this, h, body.data(), body.size());
+        Message m;
+        if (readMessage(*this, m) != ReadResult::Ok) return json{{"t", "<closed>"}};
+        return m.h;
+    }
+    void send(json h, const Bytes& body = {}) { writeMessage(*this, h, body.data(), body.size()); }
+    json hello(const std::string& role = "control") {
+        json r = call({{"t", "hello"}, {"v", 1}, {"role", role}, {"app", "test"}});
+        sid = r.value("sid", "");
+        return r;
+    }
+};
+
+// ---------------------------------------------------------------- helpers
+static Bytes randomData(size_t n, uint32_t seed) {
+    Bytes b(n);
+    std::mt19937 rng(seed);
+    for (auto& x : b) x = (uint8_t)rng();
+    return b;
+}
+static long rssKb() {
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line))
+        if (line.rfind("VmRSS:", 0) == 0) return std::stol(line.substr(6));
+    return -1;
+}
+static std::string fileSha(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    crypto::Sha256 h;
+    std::vector<char> b(1 << 20);
+    while (f) {
+        f.read(b.data(), b.size());
+        if (f.gcount() > 0) h.update(b.data(), (size_t)f.gcount());
+    }
+    return h.finishHex();
+}
+
+// ---------------------------------------------------------------- unit tests
+static void unitTests() {
+    std::cout << "[unit] encoding\n";
+    uint8_t raw[] = {0x00, 0xff, 0x10, 0xab};
+    CHECK(toHex(raw, 4) == "00ff10ab");
+    Bytes back;
+    CHECK(fromHex("00ff10ab", back) && back == Bytes(raw, raw + 4));
+    CHECK(!fromHex("0g", back));
+    CHECK(base64url((const uint8_t*)"hi?", 3) == "aGk_");
+    CHECK(constantTimeEquals("abc", "abc") && !constantTimeEquals("abc", "abd") && !constantTimeEquals("a", "ab"));
+
+    std::cout << "[unit] framing\n";
+    MemStream ms;
+    Bytes body = randomData(1000, 1);
+    CHECK(writeMessage(ms, json{{"t", "x"}, {"id", 7}}, body.data(), body.size()));
+    Message m;
+    CHECK(readMessage(ms, m) == ReadResult::Ok && m.type() == "x" && m.id() == 7 && m.body == body && m.h["v"] == 1);
+    MemStream bad;
+    bad.buf = {0xff, 0xff, 0xff, 0xff, 0, 1};
+    CHECK(readMessage(bad, m) == ReadResult::TooLarge);
+    MemStream notObj;
+    Bytes f = encodeFrame(json::array({1, 2}));
+    notObj.buf = f;
+    CHECK(readMessage(notObj, m) == ReadResult::Malformed);
+    std::string deep(40, '[');
+    CHECK(!jsonDepthOk(deep, 16));
+    CHECK(jsonDepthOk("{\"a\":\"[[[[[[[[[[[[[[[[[[[[[\"}", 16));  // brackets inside strings ignored
+    MemStream trunc;
+    trunc.buf = encodeFrame(json{{"t", "y"}});
+    trunc.buf.pop_back();
+    CHECK(readMessage(trunc, m) == ReadResult::Closed);
+
+    std::cout << "[unit] file names & paths\n";
+    CHECK(paths::sanitizeFileName("IMG_0001.HEIC") == "IMG_0001.HEIC");
+    CHECK(paths::sanitizeFileName("../../etc/passwd") == ".._.._etc_passwd");
+    CHECK(paths::sanitizeFileName("..") == "");
+    CHECK(paths::sanitizeFileName("a:b*c?.txt") == "a_b_c_.txt");
+    CHECK(paths::sanitizeFileName("CON") == "_CON");
+    CHECK(paths::sanitizeFileName("com1.txt") == "_com1.txt");
+    CHECK(paths::sanitizeFileName("name. . ") == "name");
+    CHECK(paths::sanitizeFileName("ünïcødé 写真.jpg") == "ünïcødé 写真.jpg");
+    std::string longName(300, 'a');
+    longName += ".mov";
+    std::string ln = paths::sanitizeFileName(longName);
+    CHECK(ln.size() <= 200 && ln.size() > 150 && ln.substr(ln.size() - 4) == ".mov");
+
+    fs::path tmp = fs::temp_directory_path() / ("orion-unit-" + std::to_string(getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp / "root" / "sub");
+    fs::create_directories(tmp / "outside");
+    std::ofstream(tmp / "root" / "sub" / "f.txt") << "x";
+    fs::create_directory_symlink(tmp / "outside", tmp / "root" / "link");
+    CHECK(paths::resolveUnder(tmp / "root", "sub/f.txt").has_value());
+    CHECK(!paths::resolveUnder(tmp / "root", "../outside").has_value());
+    CHECK(!paths::resolveUnder(tmp / "root", "sub/../../outside").has_value());
+    CHECK(!paths::resolveUnder(tmp / "root", "/etc/passwd").has_value());
+    CHECK(!paths::resolveUnder(tmp / "root", "link").has_value());
+    CHECK(!paths::resolveUnder(tmp / "root", "link/x").has_value());
+    CHECK(!paths::resolveUnder(tmp / "root", "sub//f.txt").has_value());
+    std::ofstream(tmp / "root" / "a.txt") << "1";
+    std::ofstream(tmp / "root" / "a (1).txt") << "2";
+    CHECK(paths::uniqueDestination(tmp / "root", "a.txt").filename() == "a (2).txt");
+    CHECK(paths::uniqueDestination(tmp / "root", "b.txt").filename() == "b.txt");
+    fs::remove_all(tmp);
+
+    std::cout << "[unit] crypto\n";
+    CHECK(toHex(crypto::sha256("abc", 3)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    std::string sas1 = crypto::pairingSas("aa", "bb", "n"), sas2 = crypto::pairingSas("aa", "bb", "n");
+    CHECK(sas1 == sas2 && sas1.size() == 6 && sas1 != crypto::pairingSas("aa", "bc", "n"));
+    CHECK(sas1 == "360526");  // shared test vector with OrionTests (Swift) and Python reference
+    std::string d = crypto::randomDigits(4);
+    CHECK(d.size() == 4 && std::all_of(d.begin(), d.end(), ::isdigit));
+    crypto::Identity idn;
+    CHECK(crypto::generateIdentity("test", idn) && idn.fingerprintHex.size() == 64 && idn.keyPem.find("PRIVATE KEY") != std::string::npos);
+    CHECK(validTransferId("abcdef12-3456") && !validTransferId("../../x") && !validTransferId("short"));
+}
+
+// ---------------------------------------------------------------- integration tests
+static void integrationTests() {
+    fs::path home = fs::temp_directory_path() / ("orion-it-" + std::to_string(getpid()));
+    fs::remove_all(home);
+    PosixPlatform plat(home, /*autoApprove=*/true);
+    Agent agent(plat);
+    CHECK(agent.start(0, "127.0.0.1"));
+    uint16_t port = agent.port();
+    std::string fp = agent.fingerprint();
+    ClientIdentity phone = makeRsaClientIdentity("Orion iPhone A");
+    ClientIdentity stranger = makeRsaClientIdentity("Stranger");
+
+    std::cout << "[it] pinning & unauthenticated access\n";
+    {
+        TestClient wrongPin(port, std::string(64, '0'), &phone);
+        CHECK(!wrongPin.ok);  // MITM / wrong host is detected by the client
+    }
+    {
+        TestClient noCert(port, fp, nullptr);
+        CHECK(noCert.ok);
+        json r = noCert.call({{"t", "hello"}, {"v", 1}});
+        CHECK(r["t"] == "error" && r["code"] == "auth");
+    }
+    {
+        TestClient c(port, fp, &stranger);
+        json r = c.call({{"t", "hello"}, {"v", 1}});
+        CHECK(r["t"] == "error" && r["code"] == "auth");  // not paired, no window
+    }
+
+    std::cout << "[it] pairing\n";
+    PairingInfo pi = agent.openPairingWindow(120);
+    CHECK(pi.qrUrl.find("fp=" + fp) != std::string::npos && pi.manualCode.size() == 9);
+    std::string nonce = pi.qrUrl.substr(pi.qrUrl.find("&k=") + 3);
+    {
+        TestClient c(port, fp, &phone);
+        json r = c.call({{"t", "pair.request"}, {"nonce", "wrong-nonce"}, {"deviceName", "iPhone"}});
+        CHECK(r["t"] == "error" && r["code"] == "auth");
+    }
+    {
+        TestClient c(port, fp, &phone);
+        json r = c.call({{"t", "pair.request"}, {"nonce", nonce}, {"deviceName", "Tarun's iPhone"}, {"deviceId", "dev-1"}});
+        CHECK(r["t"] == "pair.pending" && r["sas"] == plat.lastSas);
+        CHECK(r["sas"] == crypto::pairingSas(fp, phone.fp, nonce));  // phone computes the same code
+        Message m;
+        CHECK(readMessage(c, m) == ReadResult::Ok && m.type() == "pair.ok");
+        CHECK(m.h.value("sunshinePin", "").size() == 4 && m.h["hostId"] == agent.hostId());
+        CHECK(plat.lastPinDevice == "Tarun's iPhone");
+    }
+    {
+        TestClient c(port, fp, &stranger);  // replay of a consumed nonce
+        json r = c.call({{"t", "pair.request"}, {"nonce", nonce}, {"deviceName", "evil"}});
+        CHECK(r["t"] == "error");
+    }
+    // Manual code path + local decline.
+    ClientIdentity phoneB = makeRsaClientIdentity("Orion iPhone B");
+    pi = agent.openPairingWindow(120);
+    plat.approve = false;
+    {
+        TestClient c(port, fp, &phoneB);
+        std::string code = pi.manualCode;
+        for (auto& ch : code) ch = (char)std::tolower(ch);  // case-insensitive entry
+        json r = c.call({{"t", "pair.request"}, {"nonce", code}, {"deviceName", "B"}});
+        CHECK(r["t"] == "pair.pending");
+        Message m;
+        CHECK(readMessage(c, m) == ReadResult::Ok && m.type() == "error");  // declined on PC
+    }
+    plat.approve = true;
+    CHECK(agent.trustedDevices().size() == 1);
+    {   // An already-trusted phone can pair again (e.g. after reinstalling the app).
+        PairingInfo again = agent.openPairingWindow(120);
+        std::string n2 = again.qrUrl.substr(again.qrUrl.find("&k=") + 3);
+        TestClient c(port, fp, &phone);
+        json r = c.call({{"t", "pair.request"}, {"nonce", n2}, {"deviceName", "Tarun's iPhone"}});
+        CHECK(r["t"] == "pair.pending");
+        Message m;
+        CHECK(readMessage(c, m) == ReadResult::Ok && m.type() == "pair.ok");
+        CHECK(agent.trustedDevices().size() == 1);
+    }
+    // Brute force guard closes the window after 5 bad codes.
+    agent.openPairingWindow(120);
+    for (int i = 0; i < 5; i++) {
+        TestClient c(port, fp, &phoneB);
+        c.call({{"t", "pair.request"}, {"nonce", "AAAA-AAAA"}});
+    }
+    CHECK(!agent.pairingWindowOpen());
+
+    std::cout << "[it] session, epoch, idempotency\n";
+    TestClient ctl(port, fp, &phone);
+    CHECK(ctl.ok);
+    json h = ctl.hello();
+    CHECK(h["t"] == "hello.ok" && !ctl.sid.empty() && h["perms"].size() == 4);
+    CHECK(ctl.call({{"t", "ping"}})["t"] == "pong");
+    json p1 = ctl.call({{"t", "power.action"}, {"action", "lock"}, {"id", 500}});
+    CHECK(p1["acknowledged"] == true && plat.powerCalls == 1);
+    json p2 = ctl.call({{"t", "power.action"}, {"action", "lock"}, {"id", 500}});  // duplicate delivery
+    CHECK(p2["acknowledged"] == true && plat.powerCalls == 1);
+    json st = ctl.call({{"t", "power.action"}, {"action", "lock"}, {"sid", "stale"}});
+    CHECK(st["code"] == "stale" && plat.powerCalls == 1);
+    CHECK(ctl.call({{"t", "power.action"}, {"action", "format-c"}})["code"] == "invalid");
+    {
+        // Parallel route probes open several control connections: each keeps a valid epoch.
+        TestClient probe(port, fp, &phone);
+        probe.hello();
+        CHECK(probe.sid != ctl.sid);
+        CHECK(probe.call({{"t", "power.action"}, {"action", "lock"}})["acknowledged"] == true);
+        CHECK(ctl.call({{"t", "power.action"}, {"action", "lock"}})["acknowledged"] == true);
+        CHECK(ctl.call({{"t", "power.action"}, {"action", "lock"}, {"sid", probe.sid}})["code"] == "stale");
+        CHECK(plat.powerCalls == 3);
+    }
+    CHECK(ctl.call({{"t", "nope"}})["code"] == "invalid");
+    CHECK(ctl.call({{"t", "privacy.set"}, {"active", true}})["code"] == "unsupported");  // honest on unsupported HW
+
+    std::cout << "[it] upload: integrity, sanitizing, checksum failure\n";
+    TestClient files(port, fp, &phone);
+    files.hello("files");
+    CHECK(files.call({{"t", "ping"}})["t"] == "pong");
+    auto upload = [&](TestClient& c, const std::string& tid, const std::string& name, const Bytes& data, const std::string& sha,
+                      size_t stopAfterChunks = SIZE_MAX) -> json {
+        json acc = c.call({{"t", "file.offer"}, {"tid", tid}, {"name", name}, {"size", (uint64_t)data.size()}, {"sha256", sha},
+                           {"dest", "downloads"}});
+        if (acc["t"] != "file.accept") return acc;
+        uint64_t off = acc["offset"];
+        size_t chunks = 0;
+        while (off < data.size()) {
+            if (chunks++ == stopAfterChunks) return json{{"t", "stopped"}, {"offset", off}};
+            size_t n = std::min<size_t>(kChunkSize, data.size() - off);
+            c.send({{"t", "file.chunk"}, {"tid", tid}, {"offset", off}}, Bytes(data.begin() + off, data.begin() + off + n));
+            off += n;
+        }
+        return c.call({{"t", "file.end"}, {"tid", tid}});
+    };
+    Bytes photo = randomData(5 * 1024 * 1024 + 123, 42);
+    std::string photoSha = toHex(crypto::sha256(photo));
+    json done = upload(files, "tid-photo-0001", "IMG_4242.HEIC", photo, photoSha);
+    CHECK(done["t"] == "file.done" && done["sha256"] == photoSha);
+    fs::path got = home / "files" / "downloads" / "IMG_4242.HEIC";
+    CHECK(fs::exists(got) && fs::file_size(got) == photo.size() && fileSha(got) == photoSha);
+    json done2 = upload(files, "tid-photo-0002", "IMG_4242.HEIC", photo, photoSha);  // duplicate name
+    CHECK(done2["name"] == "IMG_4242 (1).HEIC");
+    json evil = upload(files, "tid-evil-00001", "../../../evil.sh", Bytes{'h', 'i'}, toHex(crypto::sha256("hi", 2)));
+    CHECK(evil["t"] == "file.done" && fs::exists(home / "files" / "downloads" / ".._.._.._evil.sh") && !fs::exists(home / "evil.sh"));
+    json bad = upload(files, "tid-badsum-001", "x.bin", Bytes{'a', 'b'}, std::string(64, 'a'));
+    CHECK(bad["code"] == "checksum" && !fs::exists(home / "files" / "downloads" / "x.bin"));
+    json empty = upload(files, "tid-empty-0001", "empty.txt", Bytes{}, toHex(crypto::sha256("", 0)));
+    CHECK(empty["t"] == "file.done" && fs::file_size(home / "files" / "downloads" / "empty.txt") == 0);
+    CHECK(files.call({{"t", "file.offer"}, {"tid", "x"}, {"name", "a"}, {"size", 1}, {"sha256", std::string(64, 'a')}})["code"] == "invalid");
+    CHECK(files.call({{"t", "file.offer"}, {"tid", "tid-huge-00001"}, {"name", "a"}, {"size", (uint64_t)1 << 60},
+                      {"sha256", std::string(64, 'a')}})["code"] == "no_space");
+
+    std::cout << "[it] upload resume after connection loss\n";
+    Bytes video = randomData(7 * 1024 * 1024 + 5, 7);
+    std::string videoSha = toHex(crypto::sha256(video));
+    {
+        TestClient c1(port, fp, &phone);
+        c1.hello("files");
+        json s1 = upload(c1, "tid-video-0001", "Forest_scene.mov", video, videoSha, 3);
+        CHECK(s1["t"] == "stopped");
+        c1.call({{"t", "ping"}});  // make sure chunks were processed before dropping
+    }  // connection dropped mid-transfer
+    {
+        TestClient c2(port, fp, &phone);
+        c2.hello("files");
+        json acc = c2.call({{"t", "file.offer"}, {"tid", "tid-video-0001"}, {"name", "Forest_scene.mov"}, {"size", (uint64_t)video.size()},
+                            {"sha256", videoSha}, {"dest", "downloads"}});
+        CHECK(acc["t"] == "file.accept" && acc["offset"] == 3 * kChunkSize);
+        json fin = upload(c2, "tid-video-0001", "Forest_scene.mov", video, videoSha);
+        CHECK(fin["t"] == "file.done" && fileSha(home / "files" / "downloads" / "Forest_scene.mov") == videoSha);
+    }
+
+    std::cout << "[it] download + listing\n";
+    {
+        TestClient c(port, fp, &phone);
+        c.hello("files");
+        json lst = c.call({{"t", "file.list"}, {"dir", "downloads"}});
+        CHECK(lst["t"] == "file.listing" && lst["entries"].size() >= 4);
+        CHECK(c.call({{"t", "file.list"}, {"dir", "downloads"}, {"path", ".."}})["code"] == "invalid");
+        CHECK(c.call({{"t", "file.list"}, {"dir", "system32"}})["code"] == "not_found");
+        json start = c.call({{"t", "file.get"}, {"dir", "downloads"}, {"path", "IMG_4242.HEIC"}, {"tid", "tid-dl-000001"}, {"offset", 1000}});
+        CHECK(start["t"] == "file.start" && start["size"] == photo.size());
+        Bytes recv(photo.begin(), photo.begin() + 1000);
+        Message m;
+        std::string eofSha;
+        while (readMessage(c, m) == ReadResult::Ok) {
+            if (m.type() == "file.data") {
+                CHECK(m.h["offset"] == recv.size());
+                recv.insert(recv.end(), m.body.begin(), m.body.end());
+            } else {
+                eofSha = m.h.value("sha256", "");
+                break;
+            }
+        }
+        CHECK(recv == photo && eofSha == photoSha);
+    }
+
+    std::cout << "[it] bounded memory on a large upload\n";
+    {
+        size_t mb = getenv("ORION_BIG_TEST_MB") ? std::stoul(getenv("ORION_BIG_TEST_MB")) : 512;
+        TestClient c(port, fp, &phone);
+        c.hello("files");
+        long rss0 = rssKb();
+        // Stream a deterministic pattern without holding the whole file in memory.
+        Bytes chunk = randomData(kChunkSize, 99);
+        crypto::Sha256 h;
+        for (size_t i = 0; i < mb; i++) h.update(chunk.data(), chunk.size());
+        std::string sha = h.finishHex();
+        uint64_t size = (uint64_t)mb * kChunkSize;
+        json acc = c.call({{"t", "file.offer"}, {"tid", "tid-large-0001"}, {"name", "big.bin"}, {"size", size}, {"sha256", sha}});
+        CHECK(acc["t"] == "file.accept");
+        auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < mb; i++) c.send({{"t", "file.chunk"}, {"tid", "tid-large-0001"}, {"offset", (uint64_t)i * kChunkSize}}, chunk);
+        json fin = c.call({{"t", "file.end"}, {"tid", "tid-large-0001"}});
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        long rss1 = rssKb();
+        CHECK(fin["t"] == "file.done" && fin["sha256"] == sha);
+#if !defined(__SANITIZE_ADDRESS__)
+        CHECK(rss1 - rss0 < 64 * 1024);  // < 64 MB growth for a multi-hundred-MB transfer
+#endif
+        std::cout << "    " << mb << " MiB over loopback TLS in " << secs << " s (" << (mb / secs) << " MiB/s), RSS delta "
+                  << (rss1 - rss0) / 1024 << " MiB\n";
+        fs::remove(home / "files" / "downloads" / "big.bin");
+    }
+
+    std::cout << "[it] concurrency, TLS 1.2 client, malformed input\n";
+    {
+        std::vector<std::thread> ths;
+        std::atomic<int> okCount{0};
+        for (int i = 0; i < 8; i++)
+            ths.emplace_back([&] {
+                TestClient c(port, fp, &phone);
+                c.hello("files");
+                for (int k = 0; k < 20; k++)
+                    if (c.call({{"t", "ping"}})["t"] == "pong") okCount++;
+            });
+        for (auto& t : ths) t.join();
+        CHECK(okCount == 160);
+        TestClient t12(port, fp, &phone, MBEDTLS_SSL_VERSION_TLS1_2);
+        CHECK(t12.ok && t12.hello("files")["t"] == "hello.ok");
+        TestClient junk(port, fp, &phone);
+        junk.hello("files");
+        uint8_t garbage[] = {0x00, 0x00, 0x00, 0x05, 0x00, 0x03, 'a', 'b', 'c'};
+        junk.writeAll(garbage, sizeof garbage);
+        Message m;
+        CHECK(readMessage(junk, m) == ReadResult::Ok && m.h["code"] == "invalid");
+    }
+
+    std::cout << "[it] revoke\n";
+    {
+        TestClient c(port, fp, &phone);
+        c.hello();
+        CHECK(c.call({{"t", "devices.list"}})["devices"].size() == 1);
+        CHECK(c.call({{"t", "pair.revoke"}})["t"] == "ok");
+        TestClient again(port, fp, &phone);
+        CHECK(again.call({{"t", "hello"}, {"v", 1}})["code"] == "auth");
+    }
+    agent.stop();
+    fs::remove_all(home);
+}
+
+int main() {
+    if (!crypto::init()) {
+        std::cerr << "crypto init failed\n";
+        return 2;
+    }
+    unitTests();
+    integrationTests();
+    std::cout << "\n" << g_pass << " passed, " << g_fail << " failed\n";
+    return g_fail ? 1 : 0;
+}
