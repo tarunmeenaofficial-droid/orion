@@ -59,7 +59,7 @@ int oc_generate_identity(uint8_t* certDer, size_t certCap, size_t* certLen, uint
         if (mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA))) break;
         if (mbedtls_rsa_gen_key(mbedtls_pk_rsa(key), rng, NULL, 2048, 65537)) break;
         if (oc_random(serial, sizeof serial)) break;
-        serial[0] &= 0x7f;
+        serial[0] = (serial[0] & 0x3f) | 0x40;  // positive, no leading zero byte (strict DER)
         mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
         mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
         mbedtls_x509write_crt_set_subject_key(&crt, &key);
@@ -68,6 +68,9 @@ int oc_generate_identity(uint8_t* certDer, size_t certCap, size_t* certLen, uint
         if (mbedtls_x509write_crt_set_subject_name(&crt, "CN=NVIDIA GameStream Client")) break;
         if (mbedtls_x509write_crt_set_issuer_name(&crt, "CN=NVIDIA GameStream Client")) break;
         if (mbedtls_x509write_crt_set_validity(&crt, "20250101000000", "20450101000000")) break;
+        // A v3 certificate must carry at least one extension: mbedtls otherwise writes an empty
+        // Extensions SEQUENCE, which iOS's strict certificate parser rejects (errSecDecode -26275).
+        if (mbedtls_x509write_crt_set_basic_constraints(&crt, 0, -1)) break;
         int n = mbedtls_x509write_crt_der(&crt, buf, sizeof buf, rng, NULL);  // written at the END of buf
         if (n <= 0 || (size_t)n > certCap) break;
         memcpy(certDer, buf + sizeof buf - n, n);

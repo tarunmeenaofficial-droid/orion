@@ -127,7 +127,7 @@ bool generateIdentity(const std::string& commonName, Identity& out) {
         if (mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY))) break;
         if (mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(key), rngCallback, nullptr)) break;
         if (!randomBytes(serial, sizeof serial)) break;
-        serial[0] &= 0x7f;  // positive INTEGER
+        serial[0] = (serial[0] & 0x3f) | 0x40;  // positive INTEGER, no leading zero byte (strict DER parsers)
         mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
         mbedtls_x509write_crt_set_md_alg(&crt, MBEDTLS_MD_SHA256);
         mbedtls_x509write_crt_set_subject_key(&crt, &key);

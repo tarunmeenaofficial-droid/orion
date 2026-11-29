@@ -2,9 +2,10 @@
 #include "platform_win.hpp"
 
 #include <endpointvolume.h>
+#include <mmdeviceapi.h>
+#include <propkeydef.h>  // DEFINE_PROPERTYKEY, needed before the PKEY_* header under WIN32_LEAN_AND_MEAN
 #include <functiondiscoverykeys_devpkey.h>
 #include <iphlpapi.h>
-#include <mmdeviceapi.h>
 #include <powrprof.h>
 #include <shlobj.h>
 #include <wincrypt.h>
