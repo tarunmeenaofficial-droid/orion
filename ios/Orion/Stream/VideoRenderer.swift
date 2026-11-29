@@ -21,6 +21,7 @@ final class VideoRenderer {
     private(set) var hostLatencyMs: Double = 0
     var onFirstFrame: (() -> Void)?
     private var firstFrameSent = false
+    private(set) var droppedFrames = 0
 
     init() {
         layer.videoGravity = .resizeAspect
@@ -80,6 +81,14 @@ final class VideoRenderer {
         let renderer = layer.sampleBufferRenderer
         if renderer.status == .failed {
             Log.warn("video renderer failed: \(renderer.error?.localizedDescription ?? "?"); requesting IDR")
+            renderer.flush()
+            return Int32(DR_NEED_IDR)
+        }
+        // Back-pressure: if the decoder is behind (busy scenes, app in background), drop instead of
+        // queueing without limit - an unbounded queue grows memory until iOS kills the app.
+        if !renderer.isReadyForMoreMediaData {
+            droppedFrames += 1
+            if droppedFrames % 60 == 1 { Log.warn("video: decoder behind, dropped \(droppedFrames) frames") }
             renderer.flush()
             return Int32(DR_NEED_IDR)
         }

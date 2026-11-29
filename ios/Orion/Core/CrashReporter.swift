@@ -22,6 +22,7 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
             let text = "\(e.name.rawValue): \(e.reason ?? "")\n" + e.callStackSymbols.prefix(30).joined(separator: "\n")
             try? text.write(to: CrashReporter.exceptionFile, atomically: true, encoding: .utf8)
         }
+        RunHealth.reportPreviousRun()
         MXMetricManager.shared.add(self)
         handle(MXMetricManager.shared.pastDiagnosticPayloads)
         let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"

@@ -81,6 +81,7 @@ final class SessionModel {
     private var streamConfig: StreamConfig?
     private var firstFrameWatch: Task<Void, Never>?
     private var logFlush: Task<Void, Never>?
+    private var healthWatch: Task<Void, Never>?
 
     private init() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -247,6 +248,25 @@ final class SessionModel {
         }
     }
 
+    /// While streaming, records memory use so an unexpected exit (iOS kills apps that use too much
+    /// memory, without a crash report) can be recognised and explained on the next launch.
+    private func startHealthWatch() {
+        healthWatch?.cancel()
+        healthWatch = Task { [weak self] in
+            var lastLogged = 0
+            while !Task.isCancelled {
+                guard let self, self.state == .streaming else { RunHealth.mark(streaming: false); return }
+                let mb = RunHealth.footprintMB()
+                RunHealth.mark(streaming: true, memoryMB: mb)
+                if abs(mb - lastLogged) >= 40 {
+                    Log.info("health: memory \(mb) MB, video \(Int(StreamEngine.shared.video.measuredFps)) fps, dropped \(StreamEngine.shared.video.droppedFrames), audio underruns \(StreamEngine.shared.audio.underruns)")
+                    lastLogged = mb
+                }
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+    }
+
     private func reconnectAgentOnly() {
         guard let h = host else { return }
         Task {
@@ -370,6 +390,7 @@ final class SessionModel {
             break
         case .firstFrame:
             Log.info("stream: first frame decoded")
+            startHealthWatch()
             firstFrameWatch?.cancel()
             state = .streaming
             attempt = 0
@@ -450,6 +471,8 @@ final class SessionModel {
     // MARK: Disconnect / forget
 
     func disconnect() async {
+        RunHealth.mark(streaming: false)
+        healthWatch?.cancel()
         manualDisconnect = !AppSettings.shared.reconnectAfterManualDisconnect
         connectTask?.cancel()
         retryTimer?.cancel()
@@ -494,6 +517,7 @@ final class SessionModel {
     // MARK: Control mode / orientation
 
     func setMode(_ m: ControlMode) {
+        Log.info("mode: \(controlMode) -> \(m)")
         InputSender.shared.releaseAll()
         controlMode = m
         drawerOpen = false
