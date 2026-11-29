@@ -26,5 +26,6 @@ target_link_libraries(OrionAgent PRIVATE orion_mbedtls ws2_32 bcrypt crypt32 win
                                          user32 gdi32 advapi32 shlwapi)
 if(MSVC)
   target_compile_options(OrionAgent PRIVATE /W4 /permissive- /utf-8)
-  set_property(TARGET OrionAgent PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")  # no VC++ redistributable needed
+  # Static CRT (no VC++ redistributable needed). mbedtls must use the same runtime or linking fails.
+  set_property(TARGET OrionAgent orion_mbedtls PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
