@@ -8,9 +8,12 @@
 
 #include <atomic>
 #include <future>
+#include <mutex>
+#include <thread>
 
 #include "../core/agent.hpp"
 #include "hotspot_win.hpp"
+#include "netopt_win.hpp"
 #include "platform_win.hpp"
 
 using namespace orion;
@@ -23,20 +26,28 @@ constexpr UINT WM_SHOW_PAIRING = WM_APP + 2;
 constexpr UINT WM_PAIR_RESULT = WM_APP + 3;
 constexpr UINT WM_SHOW_HOME = WM_APP + 4;
 constexpr UINT WM_HOTSPOT = WM_APP + 5;
+constexpr UINT WM_NETCHECK = WM_APP + 6;
 constexpr UINT_PTR TIMER_KEEPAWAKE = 2, TIMER_HOME = 3;
 constexpr int HOTKEY_RESTORE = 1;
-enum : UINT { ID_PAIR = 100, ID_RESTORE, ID_LOG, ID_QUIT, ID_OPEN, ID_HOTSPOT, ID_HOTSPOT_AUTO, ID_REVOKE_BASE = 1000 };
+enum : UINT { ID_PAIR = 100, ID_RESTORE, ID_LOG, ID_QUIT, ID_OPEN, ID_HOTSPOT, ID_HOTSPOT_AUTO, ID_MAKE_PRIVATE, ID_REVOKE_BASE = 1000 };
 
 HINSTANCE g_inst;
 HWND g_main = nullptr, g_pairWnd = nullptr, g_homeWnd = nullptr;
 HICON g_icon = nullptr;
 bool g_toldAboutTray = false;
-HotspotState g_hotspot;                 // last known state (UI thread)
+HotspotState g_hotspot;                 // last known state (written on the UI thread)
+std::mutex g_hotspotMu;                  // guards g_hotspot writes / reads from agent threads
 std::atomic<bool> g_hotspotBusy{false};  // a PowerShell call is running
 std::wstring g_hotspotBusyText;
 bool g_hotspotUserAction = false;
 HWND g_hotspotBtn = nullptr, g_hotspotAutoChk = nullptr;
 HBRUSH g_darkBrush = nullptr;
+WifiTuning g_wifi;                       // Wi-Fi low-latency tweaks, restored on exit
+std::atomic<bool> g_loopback{false};     // KM-TEST loopback adapter installed (offline hotspot source)
+std::vector<std::string> g_publicNets;   // connected networks Windows treats as Public (UI thread)
+std::atomic<bool> g_netCheckBusy{false};
+std::atomic<bool> g_quitting{false};
+RECT g_publicRect{};                     // clickable warning line in the home window
 NOTIFYICONDATAW g_nid{};
 std::unique_ptr<WinPlatform> g_platform;
 std::unique_ptr<Agent> g_agent;
@@ -250,21 +261,90 @@ void showPairing() {
 // ---------------------------------------------------------------- phone hotspot
 // The laptop's own Wi-Fi hotspot gives the iPhone a direct, one-hop link (lowest lag, no router,
 // no internet needed). PowerShell/WinRT calls take seconds, so they run on a worker thread.
-void hotspotRequest(int op /* 0 query, 1 start, 2 stop */, bool userAction) {
+void hotspotRequest(int op /* 0 query, 1 start, 2 stop, 3 offline setup + start */, bool userAction) {
     if (g_hotspotBusy.exchange(true)) return;
     g_hotspotUserAction = userAction;
-    g_hotspotBusyText = op == 1 ? L"Starting hotspot..." : op == 2 ? L"Stopping hotspot..." : L"";
+    g_hotspotBusyText = op == 1 ? L"Starting hotspot..." : op == 2 ? L"Stopping hotspot..." : op == 3 ? L"Setting up offline hotspot (approve the admin prompt)..." : L"";
     if (g_homeWnd) InvalidateRect(g_homeWnd, nullptr, TRUE);
     std::thread([op] {
-        HotspotState st = op == 0 ? hotspotQuery() : hotspotSet(op == 1);
+        HotspotState st;
+        if (op == 3) {
+            std::string msg;
+            if (!loopbackAdapterPresent() && !installLoopbackElevated(&msg)) {
+                st.state = "error";
+                st.error = "Offline setup didn't finish: " + msg;
+                st.needLoopback = true;
+                g_loopback = loopbackAdapterPresent();
+                PostMessageW(g_main, WM_HOTSPOT, 0, (LPARAM) new HotspotState(st));
+                return;
+            }
+            Sleep(1500);  // Windows needs a moment to create the adapter's network profile
+        }
+        st = op == 0 ? hotspotQuery() : hotspotSet(op != 2);
+        if (op == 3 && !st.on()) {  // the profile can take a few more seconds to appear
+            Sleep(4000);
+            st = hotspotSet(true);
+        }
+        g_loopback = loopbackAdapterPresent();
         PostMessageW(g_main, WM_HOTSPOT, 0, (LPARAM) new HotspotState(st));
+    }).detach();
+}
+
+bool hotspotNeedsOfflineSetup() {
+    return !g_hotspot.on() && !g_loopback && (g_hotspot.needLoopback || g_hotspot.state == "noconnection");
+}
+
+const wchar_t* hotspotButtonLabel() {
+    return g_hotspot.on() ? L"Stop hotspot" : hotspotNeedsOfflineSetup() ? L"Set up offline hotspot" : L"Start hotspot";
+}
+
+void onHotspotButton(HWND owner) {
+    if (g_hotspot.on()) return hotspotRequest(2, true);
+    if (!hotspotNeedsOfflineSetup()) return hotspotRequest(1, true);
+    int a = MessageBoxW(owner,
+                        L"Windows only starts Mobile Hotspot when it has a connection to share, even though the iPhone doesn't need "
+                        L"internet.\n\nOrion can add Microsoft's built-in \"KM-TEST Loopback Adapter\" (a virtual network card that "
+                        L"is always connected) and share that instead. It's a one-time setup and needs an administrator prompt.\n\n"
+                        L"Keep the laptop's Wi-Fi switched on (it doesn't need to be connected to anything).\n\nSet it up now?",
+                        L"Offline phone hotspot", MB_YESNO | MB_ICONQUESTION);
+    if (a == IDYES) hotspotRequest(3, true);
+}
+
+// Checks (off the UI thread) whether Windows treats the current network as Public: then the
+// firewall rules for the Private profile don't apply and the iPhone can't reach the PC.
+void netCheck() {
+    if (g_netCheckBusy.exchange(true)) return;
+    std::thread([] {
+        auto* pub = new std::vector<std::string>;
+        for (auto& n : networkCategories())
+            if (n.category == "Public") pub->push_back(n.name);
+        g_loopback = loopbackAdapterPresent();
+        PostMessageW(g_main, WM_NETCHECK, 0, (LPARAM)pub);
+    }).detach();
+}
+
+void askMakePrivate(HWND owner) {
+    if (g_publicNets.empty()) return;
+    std::wstring names;
+    for (auto& n : g_publicNets) names += (names.empty() ? L"\"" : L", \"") + widen(n) + L"\"";
+    std::wstring q = L"Windows treats " + names + L" as a Public network, so its firewall blocks the iPhone from reaching Orion "
+                     L"and the streaming service.\n\nSwitch it to Private? Only do this on a network you trust (home, your own "
+                     L"hotspot). You'll see an administrator prompt.";
+    if (MessageBoxW(owner, q.c_str(), L"Orion - network is Public", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    std::thread([] {
+        makeNetworksPrivate();
+        netCheck();
     }).detach();
 }
 
 std::wstring hotspotText() {
     if (g_hotspotBusy && !g_hotspotBusyText.empty()) return g_hotspotBusyText;
     const auto& h = g_hotspot;
-    if (h.state == "noconnection") return L"Unavailable: Windows needs the laptop's Wi-Fi turned on (it doesn't need internet).";
+    if (hotspotNeedsOfflineSetup())
+        return L"No connection to share, so Windows won't start the hotspot. Click \"Set up offline hotspot\" once (adds Microsoft's "
+               L"KM-TEST Loopback Adapter; needs admin). Keep the laptop's Wi-Fi switched on." +
+               (h.error.empty() ? L"" : L"\n" + widen(h.error));
+    if (h.state == "noconnection") return L"Unavailable: turn on the laptop's Wi-Fi (it doesn't need internet).";
     if (h.state == "error") return L"Couldn't control the hotspot: " + widen(h.error);
     if (h.state.empty() || h.state == "Unknown") return L"Checking...";
     std::wstring t;
@@ -273,6 +353,7 @@ std::wstring hotspotText() {
         t = L"On - " + band + L" - " + std::to_wstring(h.clients) + (h.clients == 1 ? L" device" : L" devices") + L"\n";
         t += L"Network: " + widen(h.ssid) + L"\nPassword: " + widen(h.pass) + L"\n";
         t += L"On the iPhone: scan the code with the Camera, or join this network in Settings > Wi-Fi.";
+        if (h.source == "loopback") t += L"\nOffline mode (sharing the loopback adapter, no internet).";
     } else if (h.state == "InTransition") {
         t = L"Changing...";
     } else {
@@ -337,7 +418,7 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             HFONT ui = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-            g_hotspotBtn = CreateWindowW(L"BUTTON", g_hotspot.on() ? L"Stop hotspot" : L"Start hotspot", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            g_hotspotBtn = CreateWindowW(L"BUTTON", hotspotButtonLabel(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                          24, 452, 180, 36, h, (HMENU)(UINT_PTR)ID_HOTSPOT, g_inst, nullptr);
             g_hotspotAutoChk = CreateWindowW(L"BUTTON", L"Turn on whenever Orion starts", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 216, 452,
                                              240, 36, h, (HMENU)(UINT_PTR)ID_HOTSPOT_AUTO, g_inst, nullptr);
@@ -356,6 +437,7 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (!IsWindowVisible(h) || IsIconic(h)) return 0;
             static int ticks = 0;
             if (++ticks % 5 == 0) hotspotRequest(0, false);  // refresh hotspot status every ~10 s
+            if (ticks % 15 == 0) netCheck();                  // and the network category every ~30 s
             std::wstring t = homeText();
             if (t != g_homeText) {  // repaint only on change (no flicker)
                 g_homeText = t;
@@ -366,9 +448,24 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND:
             if (LOWORD(wp) == ID_PAIR) PostMessageW(g_main, WM_SHOW_PAIRING, 0, 0);
             if (LOWORD(wp) == ID_LOG) ShellExecuteW(nullptr, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            if (LOWORD(wp) == ID_HOTSPOT) hotspotRequest(g_hotspot.on() ? 2 : 1, true);
+            if (LOWORD(wp) == ID_HOTSPOT) onHotspotButton(h);
             if (LOWORD(wp) == ID_HOTSPOT_AUTO) setHotspotAutoStart(SendMessageW(g_hotspotAutoChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
             return 0;
+        case WM_LBUTTONUP: {
+            POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+            if (!g_publicNets.empty() && PtInRect(&g_publicRect, pt)) askMakePrivate(h);
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(h, &pt);
+            if (!g_publicNets.empty() && PtInRect(&g_publicRect, pt)) {
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        }
         case WM_CTLCOLORBTN:
             return (LRESULT)GetStockObject(NULL_BRUSH);
         case WM_CTLCOLORSTATIC: {  // the checkbox: light text on the dark background
@@ -395,9 +492,17 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             RECT t{72, 22, rc.right - 24, 60};
             DrawTextW(dc, L"Orion", -1, &t, DT_LEFT);
             SelectObject(dc, body);
-            SetTextColor(dc, RGB(48, 209, 88));
             RECT t1{24, 74, rc.right - 24, 98};
-            DrawTextW(dc, L"Running in the background", -1, &t1, DT_LEFT);
+            if (!g_publicNets.empty()) {
+                SetTextColor(dc, RGB(255, 159, 10));
+                std::wstring w = L"\x26A0  \"" + widen(g_publicNets[0]) + L"\" is a Public network - iPhone may be blocked. Click to fix.";
+                DrawTextW(dc, w.c_str(), -1, &t1, DT_LEFT | DT_END_ELLIPSIS | DT_SINGLELINE);
+                g_publicRect = t1;
+            } else {
+                SetTextColor(dc, RGB(48, 209, 88));
+                DrawTextW(dc, L"Running in the background", -1, &t1, DT_LEFT);
+                g_publicRect = RECT{};
+            }
             SetTextColor(dc, RGB(220, 224, 232));
             RECT t2{24, 106, rc.right - 24, 290};
             DrawTextW(dc, g_homeText.c_str(), -1, &t2, DT_LEFT | DT_WORDBREAK);
@@ -446,6 +551,7 @@ void showHome() {
     }
     g_homeText = homeText();
     hotspotRequest(0, false);
+    netCheck();
     InvalidateRect(g_homeWnd, nullptr, TRUE);
     ShowWindow(g_homeWnd, IsIconic(g_homeWnd) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g_homeWnd);
@@ -460,7 +566,9 @@ void showMenu() {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | MF_DEFAULT, ID_OPEN, L"Open Orion");
     AppendMenuW(m, MF_STRING, ID_PAIR, L"Pair iPhone...");
-    AppendMenuW(m, MF_STRING | (g_hotspotBusy ? MF_GRAYED : 0), ID_HOTSPOT, g_hotspot.on() ? L"Stop phone hotspot" : L"Start phone hotspot");
+    AppendMenuW(m, MF_STRING | (g_hotspotBusy ? MF_GRAYED : 0), ID_HOTSPOT,
+                g_hotspot.on() ? L"Stop phone hotspot" : hotspotNeedsOfflineSetup() ? L"Set up offline phone hotspot..." : L"Start phone hotspot");
+    if (!g_publicNets.empty()) AppendMenuW(m, MF_STRING, ID_MAKE_PRIVATE, L"Network is Public - make it Private...");
     HMENU devs = CreatePopupMenu();
     g_menuDevices = g_agent->trustedDevices();
     if (g_menuDevices.empty()) AppendMenuW(devs, MF_STRING | MF_GRAYED, 0, L"No paired devices");
@@ -487,6 +595,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_TRAY:
             if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) showMenu();
+            else if (LOWORD(lp) == NIN_BALLOONUSERCLICK && !g_publicNets.empty()) askMakePrivate(nullptr);
             else if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) showHome();
             return 0;
         case WM_SHOW_PAIRING:
@@ -498,27 +607,49 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_HOTSPOT: {
             std::unique_ptr<HotspotState> st((HotspotState*)lp);
             bool wasOn = g_hotspot.on();
-            g_hotspot = *st;
+            {
+                std::lock_guard<std::mutex> lk(g_hotspotMu);
+                g_hotspot = *st;
+            }
             g_hotspotBusy = false;
             g_hotspotBusyText.clear();
-            if (g_hotspotBtn) SetWindowTextW(g_hotspotBtn, g_hotspot.on() ? L"Stop hotspot" : L"Start hotspot");
+            if (g_hotspotBtn) SetWindowTextW(g_hotspotBtn, hotspotButtonLabel());
             if (g_homeWnd) InvalidateRect(g_homeWnd, nullptr, TRUE);
             if (g_hotspotUserAction || g_hotspot.on() != wasOn) {
                 if (g_hotspot.on() && !wasOn)
                     balloon(L"Phone hotspot is on", L"On the iPhone, join \"" + widen(g_hotspot.ssid) + L"\" in Settings > Wi-Fi.");
                 else if (g_hotspotUserAction && g_hotspot.state == "error")
                     balloon(L"Hotspot problem", widen(g_hotspot.error));
+                else if (g_hotspotUserAction && hotspotNeedsOfflineSetup())
+                    balloon(L"Hotspot needs a one-time setup", L"No connection to share. Open Orion and click \"Set up offline hotspot\".");
                 else if (g_hotspotUserAction && g_hotspot.state == "noconnection")
                     balloon(L"Hotspot unavailable", L"Turn on the laptop's Wi-Fi first (internet isn't needed).");
             }
             g_hotspotUserAction = false;
             return 0;
         }
+        case WM_NETCHECK: {
+            std::unique_ptr<std::vector<std::string>> pub((std::vector<std::string>*)lp);
+            g_netCheckBusy = false;
+            bool fresh = !pub->empty() && *pub != g_publicNets;
+            g_publicNets = *pub;
+            if (fresh) {
+                OLOGW("network \"%s\" is Public: firewall rules for Private networks don't apply", g_publicNets[0].c_str());
+                balloon(L"Network is set to Public", L"\"" + widen(g_publicNets[0]) + L"\" is Public, so Windows Firewall may block "
+                        L"the iPhone. Click here to switch it to Private.");
+            }
+            if (g_homeWnd) InvalidateRect(g_homeWnd, nullptr, TRUE);
+            return 0;
+        }
         case WM_TIMER:
             if (wp == TIMER_KEEPAWAKE) {
                 // While an iPhone is connected the PC must not fall asleep under it.
-                if (g_agent && g_agent->liveSessions() > 0) SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+                bool live = g_agent && g_agent->liveSessions() > 0;
+                if (live) SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
                 else SetThreadExecutionState(ES_CONTINUOUS);
+                g_wifi.setStreaming(live);  // pause Wi-Fi background scans only while an iPhone is connected
+                static int n = 0;
+                if (++n % 8 == 0) netCheck();  // ~2 min
             }
             return 0;
         case WM_PAIR_RESULT: {
@@ -548,7 +679,8 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             UINT id = LOWORD(wp);
             if (id == ID_PAIR) showPairing();
             else if (id == ID_OPEN) showHome();
-            else if (id == ID_HOTSPOT) hotspotRequest(g_hotspot.on() ? 2 : 1, true);
+            else if (id == ID_HOTSPOT) onHotspotButton(nullptr);
+            else if (id == ID_MAKE_PRIVATE) askMakePrivate(nullptr);
             else if (id == ID_RESTORE) g_platform->privacyRestore();
             else if (id == ID_LOG) ShellExecuteW(nullptr, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             else if (id == ID_QUIT) DestroyWindow(h);
@@ -561,6 +693,7 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_ENDSESSION:
         case WM_DESTROY:
+            if (msg == WM_DESTROY || wp) g_wifi.restore();  // sign-out/shutdown may never reach the end of wWinMain
             KillTimer(h, TIMER_KEEPAWAKE);
             SetThreadExecutionState(ES_CONTINUOUS);
             if (g_homeWnd) DestroyWindow(g_homeWnd);
@@ -579,6 +712,13 @@ int handleCli(int argc, wchar_t** argv) {
         return dpapiSave(dataDir() / L"sunshine.dpapi", j.dump()) ? 0 : 1;
     }
     if (cmd == L"--version") return 0;
+    if (cmd == L"--install-loopback") {  // run elevated by the "Set up offline hotspot" button
+        logSetFile(narrow((dataDir() / L"agent.log").wstring()));
+        std::string msg;
+        unsigned long rc = loopbackAdapterPresent() ? 0 : installLoopbackAdapter(&msg);
+        OLOGI("--install-loopback: %lu %s", rc, msg.c_str());
+        return rc == 0 ? 0 : 3;
+    }
     if (cmd == L"--quit") {
         // Used by the installer/uninstaller: stop the running agent gracefully (restores the display).
         HWND w = FindWindowW(L"OrionAgentMain", nullptr);
@@ -683,6 +823,31 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (!RegisterHotKey(g_main, HOTKEY_RESTORE, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12))
         OLOGW("could not register Ctrl+Alt+Shift+F12 (in use by another app)");
     SetTimer(g_main, TIMER_KEEPAWAKE, 15000, nullptr);
+    g_platform->setHotspotInfo([] {  // read from agent threads: copy under no lock is fine for these PODs
+        HotspotState h;
+        {
+            std::lock_guard<std::mutex> lk(g_hotspotMu);
+            h = g_hotspot;
+        }
+        std::string band = h.band == "FiveGigahertz" ? "5 GHz" : h.band == "TwoPointFourGigahertz" ? "2.4 GHz" : h.band == "SixGigahertz" ? "6 GHz" : "";
+        return json{{"on", h.on()}, {"band", band}, {"clients", h.clients}, {"source", h.source}, {"offlineReady", g_loopback.load()}};
+    });
+    // Low-latency setup, off the UI thread: Wi-Fi power saving off + media streaming mode, and the
+    // Sunshine NVENC profile (Sunshine may still be starting at sign-in, so retry for ~2 minutes).
+    std::thread([] {
+        g_wifi.apply();
+        for (int i = 0; i < 12 && !g_quitting; i++) {
+            try {
+                json r = g_platform->sunshine().applyLowLatencyProfile(g_agent->liveSessions() == 0);
+                if (!r.contains("error")) break;
+                OLOGD("sunshine profile: %s", r.value("error", "").c_str());
+            } catch (const std::exception& e) {
+                OLOGD("sunshine profile: %s", e.what());
+            }
+            for (int k = 0; k < 20 && !g_quitting; k++) Sleep(500);
+        }
+    }).detach();
+    netCheck();
     if (hotspotAutoStart()) hotspotRequest(1, false);
     if (showPairOnStart || (!background && g_agent->trustedDevices().empty())) PostMessageW(g_main, WM_SHOW_PAIRING, 0, 0);
     else if (!background) PostMessageW(g_main, WM_SHOW_HOME, 0, 0);
@@ -692,7 +857,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
+    g_quitting = true;
     unregisterMdns();
+    g_wifi.restore();  // power saving back to what it was
     g_agent->stop();  // also restores the laptop display if privacy mode was on
     g_agent.reset();
     g_platform.reset();

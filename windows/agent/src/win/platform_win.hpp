@@ -41,6 +41,10 @@ public:
     void sunshineUnpair(const std::string& deviceName) override { sunshine_->unpair(deviceName); }
     json startupInfo() override;
     void wakeDisplay() override;
+    json netStatus() override;
+    // main_win supplies the current phone-hotspot state (owned by the UI thread).
+    void setHotspotInfo(std::function<json()> f) { hotspotInfo_ = std::move(f); }
+    SunshineClient& sunshine() { return *sunshine_; }
 
     DisplayManager& display() { return *display_; }
 
@@ -49,6 +53,7 @@ private:
     PairingDone done_;
     std::unique_ptr<DisplayManager> display_;
     std::unique_ptr<SunshineClient> sunshine_;
+    std::function<json()> hotspotInfo_;
 };
 
 // DPAPI (CurrentUser) helpers, also used by --set-sunshine-creds.

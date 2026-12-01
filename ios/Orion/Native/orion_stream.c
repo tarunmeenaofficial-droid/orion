@@ -77,10 +77,13 @@ int orion_stream_start(const OrionStreamParams* p, const OrionStreamCallbacks* c
     dr.setup = drSetup;
     dr.cleanup = drCleanup;
     dr.submitDecodeUnit = drSubmit;
-    // Direct submit: hand frames to VideoToolbox from the receive thread (enqueue is non-blocking),
-    // saving a queue hop. RFI lets the host repair loss without a full keyframe.
+    // Direct submit: frames go straight into the app's own 2-frame decode queue (VideoRenderer),
+    // not moonlight's deeper one. On a lost frame moonlight asks the PC for a keyframe (H.264) or a
+    // reference-frame invalidation (HEVC: repairs loss without a big keyframe).
+    // Intra refresh: the PC refreshes the picture in thin stripes instead of periodic full
+    // keyframes, so there are no bitrate spikes that make Wi-Fi stutter (NVENC; ignored otherwise).
     dr.capabilities = CAPABILITY_DIRECT_SUBMIT | CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC |
-                      CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
+                      CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1 | CAPABILITY_INTRA_REFRESH;
 
     AUDIO_RENDERER_CALLBACKS ar;
     LiInitializeAudioCallbacks(&ar);

@@ -31,6 +31,26 @@ jobs:
           $p = Start-Process -FilePath $exe -ArgumentList '--set-sunshine-creds', 'test', 'test' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "CLI failed (exit $($p.ExitCode))" }
           Get-Item $exe | Format-List Name, Length
+      - name: Check PowerShell scripts parse (installer + hotspot scripts)
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in @('windows/installer/configure.ps1')) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs) | Out-Null
+            foreach ($e in $errs) { Write-Host "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"; $bad++ }
+          }
+          # The agent embeds its hotspot scripts as C++ raw strings: extract and parse them too.
+          $src = Get-Content -Raw windows/agent/src/win/hotspot_win.cpp
+          $parts = [regex]::Matches($src, 'R"PS\((.*?)\)PS"', 'Singleline') | ForEach-Object { $_.Groups[1].Value }
+          foreach ($action in @('', $parts[1], $parts[2])) {
+            $script = $parts[0] + $action + $parts[3]
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$null, [ref]$errs) | Out-Null
+            foreach ($e in $errs) { Write-Host "::error file=hotspot_win.cpp::$($e.Message)"; $bad++ }
+          }
+          if ($bad) { throw "$bad PowerShell parse error(s)" }
+          Write-Host "PowerShell scripts parse OK ($($parts.Count) hotspot fragments)"
       - name: Build installer (Inno Setup)
         shell: pwsh
         run: |

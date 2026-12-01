@@ -72,6 +72,10 @@ final class AppSettings {
     var fps: Int { didSet { d.set(fps, forKey: "fps") } }
     var bitrateKbps: Int { didSet { d.set(bitrateKbps, forKey: "bitrate") } }  // 0 = automatic
     var preferHEVC: Bool { didSet { d.set(preferHEVC, forKey: "hevc") } }
+    /// Lower bitrate/resolution when Wi-Fi gets busy instead of lagging, and go back up after.
+    var adaptiveQuality: Bool { didSet { d.set(adaptiveQuality, forKey: "adaptiveQuality") } }
+    /// Small live stats overlay on the stream (latency, fps, bitrate, loss, Wi-Fi band).
+    var showStats: Bool { didSet { d.set(showStats, forKey: "showStats") } }
     var audioOutput: AudioOutput { didSet { d.set(audioOutput.rawValue, forKey: "audioOut") } }
     var audioQuality: AudioQuality { didSet { d.set(audioQuality.rawValue, forKey: "audioQ") } }
     var pointerSpeed: Double { didSet { d.set(pointerSpeed, forKey: "pointerSpeed") } }
@@ -85,7 +89,7 @@ final class AppSettings {
                               "resolution": StreamResolution.p1080.rawValue, "fps": 60, "bitrate": 0, "hevc": true,
                               "audioOut": AudioOutput.iphone.rawValue, "audioQ": AudioQuality.high.rawValue,
                               "pointerSpeed": 1.0, "tapToClick": true, "haptics": true, "gestureHelp": true,
-                              "reconnectManual": false])
+                              "reconnectManual": false, "adaptiveQuality": true, "showStats": false])
         autoConnect = d.bool(forKey: "autoConnect")
         routePreference = RoutePreference(rawValue: d.string(forKey: "route") ?? "") ?? .lanFirst
         offlineFallback = d.bool(forKey: "offlineFallback")
@@ -93,6 +97,8 @@ final class AppSettings {
         fps = d.integer(forKey: "fps")
         bitrateKbps = d.integer(forKey: "bitrate")
         preferHEVC = d.bool(forKey: "hevc")
+        adaptiveQuality = d.bool(forKey: "adaptiveQuality")
+        showStats = d.bool(forKey: "showStats")
         audioOutput = AudioOutput(rawValue: d.string(forKey: "audioOut") ?? "") ?? .iphone
         audioQuality = AudioQuality(rawValue: d.string(forKey: "audioQ") ?? "") ?? .high
         pointerSpeed = d.double(forKey: "pointerSpeed")

@@ -202,3 +202,85 @@ final class IdentityTests: XCTestCase {
         XCTAssertTrue(IdentityError.storage(-34018).localizedDescription.contains("-34018"))
     }
 }
+
+final class AdaptiveQualityTests: XCTestCase {
+    let base = QualityStep(width: 1920, height: 1080, fps: 120, bitrateKbps: 25_000)
+    let clean = LinkSample(rttMs: 4, framesShown: 120)
+    let busy = LinkSample(rttMs: 4, framesShown: 100, lostFrames: 5)
+
+    func testLadderGoesDownBitrateThenFpsThenResolution() {
+        let l = AdaptiveQuality.makeLadder(base: base)
+        XCTAssertEqual(l.first, base)
+        for (a, b) in zip(l, l.dropFirst()) {
+            XCTAssertTrue(b.bitrateKbps < a.bitrateKbps || b.fps < a.fps || b.height < a.height, "every rung must be lower")
+            XCTAssertLessThanOrEqual(b.bitrateKbps, a.bitrateKbps)
+        }
+        XCTAssertEqual(l[1].fps, 120)                 // first: only bitrate drops
+        XCTAssertTrue(l.contains { $0.height == 1080 && $0.fps == 60 })
+        XCTAssertEqual(l.last?.height, 720)
+        XCTAssertGreaterThanOrEqual(l.last!.bitrateKbps, 3_000)
+    }
+
+    func testCleanLinkNeverChanges() {
+        var a = AdaptiveQuality(base: base)
+        for t in 0..<600 { XCTAssertNil(a.observe(clean, now: Double(t))) }
+        XCTAssertEqual(a.level, 0)
+    }
+
+    func testSustainedLossStepsDownOnceThenWaits() {
+        var a = AdaptiveQuality(base: base)
+        var changes: [Int] = []
+        for t in 0..<6 { if a.observe(busy, now: Double(t)) != nil { changes.append(t) } }
+        XCTAssertEqual(changes, [2])  // 3rd bad second
+        XCTAssertEqual(a.level, 1)
+        // Still bad: the next step needs the minimum gap between relaunches (8 s).
+        for t in 6..<10 { XCTAssertNil(a.observe(busy, now: Double(t))) }
+        XCTAssertNotNil(a.observe(busy, now: 10))
+        XCTAssertEqual(a.level, 2)
+    }
+
+    func testSingleBlipIsIgnored() {
+        var a = AdaptiveQuality(base: base)
+        XCTAssertNil(a.observe(busy, now: 0))
+        for t in 1..<60 { XCTAssertNil(a.observe(clean, now: Double(t))) }
+        XCTAssertEqual(a.level, 0)
+    }
+
+    func testOnAndOffTroubleStillStepsDown() {
+        var a = AdaptiveQuality(base: base)
+        var stepped = false
+        for t in 0..<20 where !stepped { stepped = a.observe(t % 2 == 0 ? busy : clean, now: Double(t)) != nil }
+        XCTAssertTrue(stepped)
+    }
+
+    func testRecoversAfterCleanPeriodAndBacksOffWhenFlapping() {
+        var a = AdaptiveQuality(base: base)
+        var t = 0.0
+        var down = 0.0
+        while a.level == 0 { if a.observe(busy, now: t) != nil { down = t }; t += 1 }
+        var upAt: Double?
+        while upAt == nil && t < down + 100 { if a.observe(clean, now: t) != nil { upAt = t }; t += 1 }
+        XCTAssertNotNil(upAt)
+        XCTAssertEqual(a.level, 0)
+        XCTAssertGreaterThanOrEqual(upAt! - down, Double(AdaptiveQuality.baseUpgradeWait))
+        // Trouble again right after going up: down again, and the next climb waits longer.
+        var down2 = 0.0
+        while a.level == 0 { if a.observe(busy, now: t) != nil { down2 = t }; t += 1 }
+        var up2: Double?
+        while up2 == nil && t < down2 + 400 { if a.observe(clean, now: t) != nil { up2 = t }; t += 1 }
+        XCTAssertNotNil(up2)
+        XCTAssertGreaterThan(up2! - down2, upAt! - down)
+    }
+
+    func testRisingLatencyCountsAsBusy() {
+        var a = AdaptiveQuality(base: base)
+        for t in 0..<10 { _ = a.observe(LinkSample(rttMs: 5, framesShown: 120), now: Double(t)) }
+        XCTAssertTrue(a.isBad(LinkSample(rttMs: 60, framesShown: 120)))
+        XCTAssertFalse(a.isBad(LinkSample(rttMs: 12, framesShown: 120)))
+    }
+
+    func testIdleDesktopIsNotBad() {
+        let a = AdaptiveQuality(base: base)
+        XCTAssertFalse(a.isBad(LinkSample(rttMs: 4, framesShown: 0)))  // static screen sends no frames
+    }
+}

@@ -1,7 +1,7 @@
 ; Orion for Windows - installer (Inno Setup 6). Built by .github/workflows/windows.yml:
-;   ISCC.exe /DAppVersion=1.1.0 /DBuildDir=<folder with OrionAgent.exe> windows\installer\orion.iss
+;   ISCC.exe /DAppVersion=1.2.0 /DBuildDir=<folder with OrionAgent.exe> windows\installer\orion.iss
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.2.0"
 #endif
 #ifndef BuildDir
   #define BuildDir "..\..\build\agent\Release"
@@ -71,6 +71,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
   Params, Msg: String;
+  PublicNets: AnsiString;
 begin
   if CurStep <> ssPostInstall then Exit;
   WizardForm.StatusLabel.Caption := 'Setting up the streaming service and starting Orion... (this can take a minute)';
@@ -88,5 +89,16 @@ begin
       Msg := 'Orion was installed, but setup could not finish configuring this PC (code ' + IntToStr(Code) + ').';
     end;
     MsgBox(Msg + #13#10#13#10 + 'Details: ' + ExpandConstant('{commonappdata}\Orion\setup.log'), mbError, MB_OK);
+  end
+  else if LoadStringFromFile(ExpandConstant('{commonappdata}\Orion\public-networks.txt'), PublicNets) then
+  begin
+    { The firewall rules only open Orion on Private networks: a Public one blocks the iPhone. }
+    if MsgBox('Windows treats this network as Public: ' + Trim(String(PublicNets)) + #13#10#13#10 +
+              'On Public networks Windows Firewall blocks the iPhone from reaching Orion. ' +
+              'Switch it to Private? Only do this for a network you trust (your home Wi-Fi).' + #13#10#13#10 +
+              'You can also do it later: Settings > Network & internet > Wi-Fi > (network) > Private network.',
+              mbConfirmation, MB_YESNO) = IDYES then
+      RunHidden(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+                '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\configure.ps1') + '" -MakePrivate', Code);
   end;
 end;

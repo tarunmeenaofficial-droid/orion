@@ -27,5 +27,5 @@ CXXFLAGS=("${TARGET[@]}" -std=c++20 -O2 -DNDEBUG -DORION_VERSION="\"$VERSION\"" 
           -Wall -Wno-unused-parameter -Wno-missing-field-initializers)
 SRCS=("$ROOT"/windows/agent/src/core/*.cpp "$ROOT"/windows/agent/src/win/*.cpp "$ROOT/third_party/qrcodegen/qrcodegen.cpp")
 "${ZIG[@]}" c++ "${CXXFLAGS[@]}" "${SRCS[@]}" "$OUT/libmbedtls.a" -o "$OUT/OrionAgent.exe" -municode -Wl,--subsystem,windows -static -s \
-  -lws2_32 -lbcrypt -lcrypt32 -lwinhttp -ldnsapi -liphlpapi -lpowrprof -lole32 -lshell32 -luser32 -lgdi32 -ladvapi32 -lshlwapi
+  -lws2_32 -lbcrypt -lcrypt32 -lwinhttp -ldnsapi -liphlpapi -lpowrprof -lole32 -lshell32 -luser32 -lgdi32 -ladvapi32 -lshlwapi -lwlanapi -lsetupapi -lnewdev -loleaut32
 echo "built $OUT/OrionAgent.exe ($(du -h "$OUT/OrionAgent.exe" | cut -f1))"

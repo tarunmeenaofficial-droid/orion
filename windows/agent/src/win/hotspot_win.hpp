@@ -7,6 +7,8 @@ namespace orion::win {
 struct HotspotState {
     std::string state;   // "On" | "Off" | "InTransition" | "Unknown" | "noconnection" | "error"
     std::string ssid, pass, band, error, note, result;
+    std::string source;         // shared connection: "internet" | "loopback" | "local"
+    bool needLoopback = false;  // Windows refused for lack of a connection: offer the loopback setup
     int clients = 0;
     bool on() const { return state == "On"; }
 };

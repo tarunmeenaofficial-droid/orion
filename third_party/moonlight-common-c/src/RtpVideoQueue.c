@@ -251,6 +251,11 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
         return 0;
     }
 
+    // ORION: count data packets that were lost on the network and are about to be rebuilt from
+    // FEC, so the app can show real packet loss (upstream declares this counter but never fills it).
+    atomic_fetch_add_explicit(&queue->stats.packetCountFecRecovered, queue->bufferDataPackets - queue->receivedDataPackets,
+                              memory_order_relaxed);
+
     if (AppVersionQuad[0] < 5) {
         // Our FEC recovery code doesn't work properly until Gen 5
         Limelog("FEC recovery not supported on Gen %d servers\n",

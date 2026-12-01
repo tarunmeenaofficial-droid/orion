@@ -1,5 +1,6 @@
 #include "win_common.hpp"  // must precede other Windows headers
 #include "platform_win.hpp"
+#include "netopt_win.hpp"
 
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
@@ -208,6 +209,28 @@ json WinPlatform::audioSet(const json& req) {
 json WinPlatform::sunshineConfigure(const json& req) {
     if (req.contains("encoder")) return sunshine_->setEncoder(req.value("encoder", "auto"));
     throw ApiError("invalid", "nothing to configure");
+}
+
+json WinPlatform::netStatus() {
+    // Cached for 3 s: the overlay polls, and WLAN/COM queries take a few milliseconds each.
+    static std::mutex mu;
+    static uint64_t at = 0;
+    static json cached;
+    std::lock_guard<std::mutex> lk(mu);
+    if (at && monotonicMs() - at < 3000) return cached;
+    WifiLink w = wifiLink();
+    json wifi = {{"connected", w.connected}, {"ssid", w.ssid}, {"band", w.band}, {"channel", w.channel},
+                 {"signal", w.signal}, {"rxMbps", w.rxMbps}, {"txMbps", w.txMbps}, {"phy", w.phy}};
+    json nets = json::array();
+    bool pub = false;
+    for (auto& n : networkCategories()) {
+        nets.push_back({{"name", n.name}, {"category", n.category}});
+        pub = pub || n.category == "Public";
+    }
+    cached = {{"wifi", wifi}, {"networks", nets}, {"publicNetwork", pub},
+              {"hotspot", hotspotInfo_ ? hotspotInfo_() : json::object()}};
+    at = monotonicMs();
+    return cached;
 }
 
 json WinPlatform::startupInfo() {

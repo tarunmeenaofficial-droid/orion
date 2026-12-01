@@ -55,6 +55,8 @@ public:
     // Makes the screen produce a fresh frame (turns it on, nudges the cursor 1 px and back) so a
     // new stream gets its first picture even when the desktop is idle.
     virtual void wakeDisplay() {}
+    // Link facts for the iPhone's stats overlay: {wifi:{band,...}, hotspot:{on,band}, networks:[...]}.
+    virtual json netStatus() { return json::object(); }
 
     using EventSink = std::function<void(const json&)>;
     void setEventSink(EventSink s) { sink_ = std::move(s); }

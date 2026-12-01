@@ -265,24 +265,42 @@ struct SettingsView: View {
                 }
             }
             Section {
-                Picker("Resolution", selection: $settings.resolution) { ForEach(StreamResolution.allCases) { Text($0.label).tag($0) } }
-                Picker("Frame rate", selection: $settings.fps) {
-                    Text("30 FPS").tag(30)
-                    Text("60 FPS").tag(60)
-                    Text("120 FPS").tag(120)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Frame rate")
+                    Picker("Frame rate", selection: $settings.fps) {
+                        Text("30").tag(30)
+                        Text("60 FPS").tag(60)
+                        Text("120 FPS").tag(120)
+                    }
+                    .pickerStyle(.segmented)
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Codec")
+                    Picker("Codec", selection: $settings.preferHEVC) {
+                        Text("HEVC (H.265)").tag(true)
+                        Text("H.264").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Picker("Resolution", selection: $settings.resolution) { ForEach(StreamResolution.allCases) { Text($0.label).tag($0) } }
                 Picker("Bitrate", selection: $settings.bitrateKbps) {
                     Text("Automatic").tag(0)
                     ForEach([10_000, 20_000, 30_000, 50_000, 80_000], id: \.self) { Text("\($0 / 1000) Mbps").tag($0) }
                 }
-                Toggle("Prefer HEVC (sharper text)", isOn: $settings.preferHEVC)
+                Toggle("Adaptive quality", isOn: $settings.adaptiveQuality)
+                Toggle("Show stats overlay", isOn: $settings.showStats)
                 Picker("PC encoder", selection: Binding(get: { session.sunshineEncoder }, set: { e in
                     Task { do { try await session.setEncoder(e) } catch { encoderError = error.localizedDescription } }
                 })) { ForEach(HostEncoder.allCases) { Text($0.label).tag($0) } }
                 .disabled(session.state != .streaming)
-            } header: { Text("Desktop") } footer: {
-                Text("Changes apply on the next connection. 120 FPS only helps if the PC can capture and encode it; the app reports the measured rate in the control drawer.")
+            } header: { Text("Stream") } footer: {
+                Text("Changes apply right away (the picture pauses for about a second). HEVC gives sharper text at the same bitrate; H.264 is the fallback if HEVC ever shows artifacts. 120 FPS needs the PC to capture and encode it - the stats overlay shows the real rate. Adaptive quality lowers bitrate, then frame rate, then resolution when Wi-Fi gets busy, and goes back up once the link is clean.")
             }
+            .onChange(of: settings.fps) { _, _ in Task { await session.applyStreamSettings() } }
+            .onChange(of: settings.preferHEVC) { _, _ in Task { await session.applyStreamSettings() } }
+            .onChange(of: settings.resolution) { _, _ in Task { await session.applyStreamSettings() } }
+            .onChange(of: settings.bitrateKbps) { _, _ in Task { await session.applyStreamSettings() } }
+            .onChange(of: settings.adaptiveQuality) { _, on in Task { await session.adaptiveQualityChanged(on) } }
             Section("Input") {
                 VStack(alignment: .leading) {
                     Text("Pointer speed")

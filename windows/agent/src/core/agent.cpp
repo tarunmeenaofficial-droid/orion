@@ -425,6 +425,7 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
         return nullptr;
     }
     if (t == "display.wake") { p_.wakeDisplay(); return okFor(m); }
+    if (t == "net.status") return okFor(m, p_.netStatus());
     if (t == "display.get") { need("display"); return okFor(m, p_.displayGet()); }
     if (t == "display.set" || t == "display.mode") { need("display"); return remember(okFor(m, p_.displaySet(m.h))); }
     if (t == "display.confirm") { need("display"); return okFor(m, p_.displayConfirm()); }

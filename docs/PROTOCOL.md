@@ -69,6 +69,11 @@ host going offline.
 `audio.set{volume?, muted?}` → `audio.state`. Routing (iPhone / laptop / both) is negotiated with
 Sunshine at stream launch (`localAudioPlayMode`) plus local mute on the phone.
 
+## Network status (any trusted device)
+`net.status` → `{wifi:{connected,ssid,band,channel,signal,rxMbps,txMbps,phy}, hotspot:{on,band,clients,source,offlineReady},
+networks:[{name,category}], publicNetwork}`. Cached 3 s on the PC. Used by the stats overlay (Wi-Fi band) and to log a
+Public-network warning.
+
 ## Files  (permission `files`; use a dedicated connection)
 Upload (iPhone → PC):
 1. `file.offer{tid, name, size, sha256, mtime?, dest:"downloads"|"pictures"|"videos"|"documents"}`

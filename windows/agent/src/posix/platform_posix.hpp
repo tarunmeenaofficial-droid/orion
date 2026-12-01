@@ -33,6 +33,10 @@ public:
     // Test hooks.
     std::atomic<bool> approve{true};
     std::atomic<int> powerCalls{0};
+    json netStatus() override {
+        return json{{"wifi", {{"connected", true}, {"band", "5 GHz"}, {"channel", 149}}}, {"hotspot", {{"on", false}}},
+                    {"networks", json::array()}, {"publicNetwork", false}};
+    }
     std::string lastPinDevice;
     std::string lastSas;
 

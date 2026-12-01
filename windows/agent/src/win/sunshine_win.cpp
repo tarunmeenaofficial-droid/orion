@@ -181,4 +181,50 @@ json SunshineClient::setEncoder(const std::string& encoder) {
     return json{{"encoder", encoder}, {"appliesTo", "next stream"}};
 }
 
+// Sunshine's NVENC path already uses ultra-low-latency tuning, CBR, no B-frames
+// (frameIntervalP = 1), no lookahead and zero reorder delay. These keys set the rest:
+//   nvenc_preset 1        -> P1, fastest preset (lowest encode latency)
+//   nvenc_twopass off     -> no extra analysis pass
+//   nvenc_vbv_increase 0  -> VBV = exactly one frame of bits (no burst buffering)
+//   nvenc_spatial_aq off  -> skips AQ analysis (a little faster)
+//   latency_over_power    -> keep GPU clocks up while streaming
+//   realtime_hags         -> realtime GPU scheduling priority with HAGS
+// Intra-refresh is requested by the iPhone per stream (CAPABILITY_INTRA_REFRESH). The encoder stays
+// on "auto" so Sunshine falls back to Quick Sync if NVENC can't see the laptop panel (hybrid GPUs).
+const std::vector<std::pair<std::string, std::string>>& SunshineClient::lowLatencyProfile() {
+    static const std::vector<std::pair<std::string, std::string>> p = {
+        {"nvenc_preset", "1"},           {"nvenc_twopass", "disabled"},          {"nvenc_vbv_increase", "0"},
+        {"nvenc_spatial_aq", "disabled"}, {"nvenc_latency_over_power", "enabled"}, {"nvenc_realtime_hags", "enabled"},
+    };
+    return p;
+}
+
+json SunshineClient::applyLowLatencyProfile(bool restartIfIdle) {
+    Resp r = request(L"GET", L"/api/config");
+    json cfg = json::parse(r.body, nullptr, false);
+    if (r.status != 200 || !cfg.is_object()) return json{{"changed", false}, {"error", "Sunshine API not reachable"}};
+    json out = json::object();
+    for (auto& [k, v] : cfg.items())
+        if (k != "status" && k != "platform" && k != "version" && v.is_string()) out[k] = v;
+    bool changed = false;
+    json applied = json::object();
+    for (auto& [k, v] : lowLatencyProfile()) {
+        applied[k] = v;
+        if (!out.contains(k) || out[k] != v) {
+            out[k] = v;
+            changed = true;
+        }
+    }
+    if (!changed) return json{{"changed", false}, {"applied", applied}};
+    Resp w = request(L"POST", L"/api/config", out.dump(), csrfToken());
+    if (w.status != 200) return json{{"changed", false}, {"error", "Sunshine refused the config (HTTP " + std::to_string(w.status) + ")"}};
+    bool restarted = false;
+    if (restartIfIdle) {
+        Resp rr = request(L"POST", L"/api/restart", "", csrfToken());
+        restarted = rr.status == 200 || rr.status == 0;  // Sunshine may drop the connection while restarting
+    }
+    OLOGI("sunshine: low-latency NVENC profile written%s", restarted ? " (Sunshine restarted)" : " (applies after Sunshine restarts)");
+    return json{{"changed", true}, {"restarted", restarted}, {"applied", applied}};
+}
+
 }  // namespace orion::win

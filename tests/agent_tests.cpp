@@ -390,6 +390,10 @@ static void integrationTests() {
     CHECK(st["code"] == "stale" && plat.powerCalls == 1);
     CHECK(ctl.call({{"t", "power.action"}, {"action", "format-c"}})["code"] == "invalid");
     {
+        json ns = ctl.call({{"t", "net.status"}, {"id", 501}});  // stats overlay: Wi-Fi band from the PC
+        CHECK(ns["re"] == 501 && ns["wifi"]["band"] == "5 GHz" && ns["hotspot"]["on"] == false);
+    }
+    {
         // Parallel route probes open several control connections: each keeps a valid epoch.
         TestClient probe(port, fp, &phone);
         probe.hello();

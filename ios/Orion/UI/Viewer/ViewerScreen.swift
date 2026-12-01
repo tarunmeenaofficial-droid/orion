@@ -32,7 +32,15 @@ struct LandscapeViewer: View {
                 .ignoresSafeArea()
                 .accessibilityAddTraits(.allowsDirectInteraction)
 
+            if AppSettings.shared.showStats && session.state == .streaming {
+                StatsOverlay()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.top, 10).padding(.leading, 14)
+            }
+
             if case .reconnecting = session.state {
+                ReconnectBanner().frame(maxHeight: .infinity, alignment: .top).padding(.top, 12)
+            } else if session.adjustingQuality {
                 ReconnectBanner().frame(maxHeight: .infinity, alignment: .top).padding(.top, 12)
             }
 
@@ -104,8 +112,14 @@ struct ControlDrawer: View {
             Item(id: "aud", title: "Audio", icon: "speaker.wave.2", action: { open(.audio) }),
             Item(id: "xfer", title: "Transfer", icon: "arrow.up.arrow.down", action: { open(.transfer) }),
             Item(id: "priv", title: "Privacy", icon: "eye.slash", action: { open(.privacy) }, selected: session.privacy.active),
+            Item(id: "stats", title: "Stats", icon: "chart.bar.xaxis", action: { toggleStats() }, selected: AppSettings.shared.showStats),
             Item(id: "set", title: "Settings", icon: "gearshape", action: { open(.settings) }),
         ]
+    }
+
+    private func toggleStats() {
+        AppSettings.shared.showStats.toggle()
+        withAnimation(.easeOut(duration: 0.18)) { session.drawerOpen = false }
     }
 
     private func open(_ k: SheetKind) {
@@ -127,8 +141,9 @@ struct ControlDrawer: View {
                 }
                 .buttonStyle(.bordered).controlSize(.small)
             }
-            let rows = [Array(items.prefix(5)), Array(items.suffix(5))]
-            ForEach(0..<2, id: \.self) { r in
+            let all = items
+            let rows = stride(from: 0, to: all.count, by: 6).map { Array(all[$0..<min($0 + 6, all.count)]) }
+            ForEach(rows.indices, id: \.self) { r in
                 HStack(spacing: 6) {
                     ForEach(rows[r]) { item in
                         Button(action: item.action) {
@@ -179,6 +194,9 @@ struct PortraitControls: View {
                     Button { session.sheet = .transfer } label: { Label("File transfer", systemImage: "arrow.up.arrow.down") }
                     Button { session.sheet = .privacy } label: { Label("Privacy mode", systemImage: "eye.slash") }
                     Button { session.sheet = .settings } label: { Label("Settings", systemImage: "gearshape") }
+                    Button { AppSettings.shared.showStats.toggle() } label: {
+                        Label(AppSettings.shared.showStats ? "Hide stats" : "Show stats", systemImage: "chart.bar.xaxis")
+                    }
                     Divider()
                     Button(role: .destructive) { Task { await session.disconnect() } } label: { Label("Disconnect", systemImage: "xmark.circle") }
                 } label: {
@@ -196,6 +214,9 @@ struct PortraitControls: View {
             StreamViewHost(touchInput: true)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .frame(maxWidth: .infinity)
+                .overlay(alignment: .topLeading) {
+                    if AppSettings.shared.showStats && session.state == .streaming { StatsOverlay().scaleEffect(0.85, anchor: .topLeading).padding(6) }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .padding(.horizontal, 4)
 

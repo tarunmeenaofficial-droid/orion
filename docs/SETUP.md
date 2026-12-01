@@ -45,6 +45,20 @@ No camera? Tap *Enter code manually* and type the 8-character code and an addres
    Tailscale name (e.g. `victus`) in *Settings › Connection*.
 Traffic is end-to-end encrypted (WireGuard) and usually peer-to-peer; no ports are opened on your router.
 
+## 6. Direct hotspot, no internet (lowest lag)
+The laptop's own Wi-Fi hotspot gives the iPhone a one-hop link — no router, no internet needed.
+1. Open Orion on the PC › **Start hotspot**. If the laptop has no internet, the button says
+   **Set up offline hotspot**: click it once and approve the admin prompt. Orion adds Microsoft's built-in
+   *KM-TEST Loopback Adapter* (a virtual network card that is always "connected") and shares that, because
+   Windows refuses to start Mobile Hotspot without some connection to share. Keep the laptop's Wi-Fi switched on.
+2. On the iPhone, scan the QR code in the Orion window with the Camera (or join the network in Settings › Wi-Fi).
+3. Open the app — it finds the PC at `192.168.137.1`.
+
+While Orion runs it also: keeps Wi-Fi power saving off (restored on exit), turns on Wi-Fi *media streaming mode*,
+pauses Wi-Fi background scans while the iPhone is connected (they cause a lag spike every ~minute), and writes
+Sunshine's low-latency NVENC settings (P1, no 2-pass, 1-frame VBV, GPU clocks up). If Windows labels your network
+**Public**, the Orion window shows an orange warning — click it to switch the network to Private.
+
 ## Using it
 * **Landscape (default):** the whole 16:9 desktop, no header. Swipe up on the small bottom handle for controls.
   Tap = click · hold = right click · hold then drag = drag · two fingers = scroll · pinch = zoom.
@@ -53,6 +67,11 @@ Traffic is end-to-end encrypted (WireGuard) and usually peer-to-peer; no ports a
   15 s, Windows reverts automatically.
 * **Audio:** iPhone / Laptop / Both. iPhone-only keeps the laptop silent (Sunshine virtual speaker).
 * **Files:** originals both ways, SHA-256 verified, resumable. Received files are in the Files app › Orion › Received.
+* **Stats overlay:** control drawer › **Stats** (or Settings › Stream). Shows ≈ latency (PC encode + half the
+  ping + iPhone receive/decode), ping, FPS, bitrate, packet loss, and the link (e.g. *PC hotspot 5 GHz*).
+* **Stream settings:** Settings › Stream › Frame rate (60 / 120) and Codec (HEVC / H.264) apply immediately.
+  **Adaptive quality** (on by default) lowers bitrate → frame rate → resolution when Wi-Fi gets busy and goes
+  back up after ~20 s of clean link; each change restarts the picture for about a second.
 
 ## Troubleshooting
 | Symptom | Fix |
@@ -63,6 +82,8 @@ Traffic is end-to-end encrypted (WireGuard) and usually peer-to-peer; no ports a
 | "Not authorized" | Pair again (the PC was reset or the device revoked) |
 | Laptop screen stays dark | Press **Ctrl+Alt+Shift+F12** on the laptop, or tray › Restore laptop display (also automatic after 20 s without the phone) |
 | App stops opening after a week | Re-sign with Sideloadly (free Apple ID limit) |
+| Hotspot "No connection to share" | Orion window › **Set up offline hotspot** (one-time, admin). Laptop Wi-Fi must be on |
+| Orange "network is Public" line | Click it (or tray › *make it Private*). Public networks block the iPhone by design |
 | Logs | PC: tray › Open log folder (`%LOCALAPPDATA%\Orion\agent.log`). iPhone: Console.app filter `app.orion.remote` |
 
 ## Revoke / uninstall

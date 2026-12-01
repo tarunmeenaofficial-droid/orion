@@ -5,8 +5,8 @@
 1 ICON "orion.ico"
 
 #ifndef ORION_VERSION_RC
-#define ORION_VERSION_RC 1,1,0,0
-#define ORION_VERSION_STR "1.1.0"
+#define ORION_VERSION_RC 1,2,0,0
+#define ORION_VERSION_STR "1.2.0"
 #endif
 
 VS_VERSION_INFO VERSIONINFO

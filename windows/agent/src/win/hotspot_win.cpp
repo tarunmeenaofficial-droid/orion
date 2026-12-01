@@ -25,10 +25,26 @@ $NI = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Con
 $TM = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
 $BAND = [Windows.Networking.NetworkOperators.TetheringWiFiBand,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
 $RES = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
-# The hotspot needs a network profile to attach to; any connected one works (internet not required).
+# Windows only starts Mobile Hotspot when it can "share" some connection. Order of preference:
+#   1. the internet connection, if there is one;
+#   2. the Microsoft KM-TEST Loopback Adapter (always "connected", no internet): the offline setup;
+#   3. any other connection that has at least local connectivity.
+$src = 'internet'
 $p = $NI::GetInternetConnectionProfile()
-if (-not $p) { $p = $NI::GetConnectionProfiles() | Where-Object { $_.IsWlanConnectionProfile -or $_.IsWwanConnectionProfile -or $_.NetworkAdapter } | Select-Object -First 1 }
-if (-not $p) { 'state=noconnection'; exit 0 }
+if (-not $p) {
+  $loop = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceDescription -like '*KM-TEST*' } |
+            ForEach-Object { $_.InterfaceGuid.Trim('{}').ToLower() })
+  if ($loop.Count) {
+    $src = 'loopback'
+    $p = $NI::GetConnectionProfiles() | Where-Object { $_.NetworkAdapter -and ($loop -contains $_.NetworkAdapter.NetworkAdapterId.ToString().ToLower()) } | Select-Object -First 1
+  }
+  if (-not $p) {
+    $src = 'local'
+    $p = $NI::GetConnectionProfiles() | Where-Object { $_.NetworkAdapter -and $_.GetNetworkConnectivityLevel() -ne 'None' } | Select-Object -First 1
+  }
+}
+if (-not $p) { 'state=noconnection'; 'needloopback=1'; exit 0 }
+"source=$src"
 $tm = $TM::CreateFromConnectionProfile($p)
 $cfg = $tm.GetCurrentAccessPointConfiguration()
 )PS";
@@ -49,6 +65,8 @@ if ($tm.TetheringOperationalState -ne 'On') {
     'note=5 GHz was refused by the Wi-Fi card; the hotspot runs on its automatic band.'
   }
   "result=$($r.Status) $($r.AdditionalErrorMessage)"
+  # Refused while sharing a non-internet connection: the loopback adapter is the reliable fix.
+  if ($r.Status -ne 'Success' -and $src -eq 'local') { 'needloopback=1' }
   Start-Sleep -Milliseconds 700
   $cfg = $tm.GetCurrentAccessPointConfiguration()
 }
@@ -158,6 +176,8 @@ HotspotState run(const char* action) {
         else if (k == "error") s.error = v;
         else if (k == "note") s.note = v;
         else if (k == "result") s.result = v;
+        else if (k == "source") s.source = v;
+        else if (k == "needloopback") s.needLoopback = v == "1";
     }
     if (out.empty()) {
         s.state = "error";

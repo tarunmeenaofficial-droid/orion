@@ -4,6 +4,8 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "../core/frame.hpp"
 
@@ -20,6 +22,11 @@ public:
     void approvePairingAsync(const std::string& deviceName, const std::string& pin);
     bool unpair(const std::string& deviceName);
     json setEncoder(const std::string& encoder);  // "auto" | "quicksync" | "nvenc"
+    // Writes Orion's low-latency NVENC settings into Sunshine's config if they differ.
+    // Returns {changed, applied:{...}} and, when changed and `restartIfIdle`, restarts Sunshine
+    // so the encoder picks them up (only safe while nobody is streaming).
+    json applyLowLatencyProfile(bool restartIfIdle);
+    static const std::vector<std::pair<std::string, std::string>>& lowLatencyProfile();
 
 private:
     struct Resp {

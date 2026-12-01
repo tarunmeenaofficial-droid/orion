@@ -52,6 +52,10 @@ final class SessionModel {
     var offlineReason: OfflineReason?
     var route: Route?
     var poorConnection = false
+    /// Live numbers for the stats overlay (updated once a second while streaming).
+    var linkStats = LinkStats()
+    /// A quality/setting change is relaunching the stream (about a second).
+    var adjustingQuality = false
     var controlMode: ControlMode = .touch
     var drawerOpen = false
     var sheet: SheetKind?
@@ -79,6 +83,10 @@ final class SessionModel {
     private let pathMonitor = NWPathMonitor()
     private var networkAvailable = true
     private var streamConfig: StreamConfig?
+    private var adaptive: AdaptiveQuality?
+    private var qualityOverride: QualityStep?
+    private var statsWatch: Task<Void, Never>?
+    private var netInfo: [String: Any] = [:]
     private var firstFrameWatch: Task<Void, Never>?
     private var logFlush: Task<Void, Never>?
     private var healthWatch: Task<Void, Never>?
@@ -318,12 +326,18 @@ final class SessionModel {
         }
 
         let prefs = AppSettings.shared
-        let (w, hgt) = prefs.resolution.size
-        let fps = prefs.fps
+        let (baseW, baseH) = prefs.resolution.size
+        let base = QualityStep(width: baseW, height: baseH, fps: prefs.fps, bitrateKbps: prefs.effectiveBitrate(remote: remote))
+        if adaptive?.ladder.first != base {  // settings or route changed: new ladder, full quality
+            adaptive = AdaptiveQuality(base: base)
+            qualityOverride = nil
+        }
+        let step = prefs.adaptiveQuality ? (qualityOverride ?? base) : base
+        let (w, hgt, fps) = (step.width, step.height, step.fps)
         let riKey = Data.random(16)
         var riKeyId: UInt32 = 0
         withUnsafeMutableBytes(of: &riKeyId) { _ = SecRandomCopyBytes(kSecRandomDefault, 4, $0.baseAddress!) }
-        let bitrate = prefs.effectiveBitrate(remote: remote)
+        let bitrate = step.bitrateKbps
         let playOnPC = prefs.audioOutput != .iphone
         let verb = current != 0 ? "/resume" : "/launch"
         let suffix = String(cString: LiGetLaunchUrlQueryParameters())
@@ -391,6 +405,9 @@ final class SessionModel {
         case .firstFrame:
             Log.info("stream: first frame decoded")
             startHealthWatch()
+            startStatsWatch()
+            adjustingQuality = false
+            adaptive?.resetStreaks()
             firstFrameWatch?.cancel()
             state = .streaming
             attempt = 0
@@ -615,6 +632,134 @@ final class SessionModel {
         _ = try? await agent?.call("devices.revoke", ["fingerprint": fp])
     }
 
+    // MARK: Stats overlay + adaptive quality
+
+    private func startStatsWatch() {
+        statsWatch?.cancel()
+        statsWatch = Task { [weak self] in
+            var prevVideo = StreamEngine.shared.video.snapshot
+            var prevRtp = RTP_VIDEO_STATS()
+            LiGetRTPVideoStats(&prevRtp)
+            var tick = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.state == .streaming, StreamEngine.shared.running else { return }
+                let v = StreamEngine.shared.video.snapshot
+                var rtp = RTP_VIDEO_STATS()
+                LiGetRTPVideoStats(&rtp)
+                self.sampleLink(video: v, prev: prevVideo, rtp: rtp, prevRtp: prevRtp)
+                prevVideo = v
+                prevRtp = rtp
+                tick += 1
+                if tick == 1 || (tick % 10 == 0 && AppSettings.shared.showStats) { await self.refreshNetInfo() }
+            }
+        }
+    }
+
+    private func sampleLink(video v: VideoStats, prev p: VideoStats, rtp: RTP_VIDEO_STATS, prevRtp: RTP_VIDEO_STATS) {
+        let shown = max(0, v.framesShown - p.framesShown)
+        let lost = max(0, v.lostFrames - p.lostFrames)
+        let drops = max(0, v.queueDrops - p.queueDrops)
+        let bytes = max(0, v.bytesReceived - p.bytesReceived)
+        let packets = rtp.packetCountVideo >= prevRtp.packetCountVideo ? rtp.packetCountVideo - prevRtp.packetCountVideo : 0
+        let repaired = rtp.packetCountFecRecovered >= prevRtp.packetCountFecRecovered
+            ? rtp.packetCountFecRecovered - prevRtp.packetCountFecRecovered : 0
+        let lossPct = packets > 0 ? Double(repaired) / Double(packets) * 100 : 0
+        let rtt = StreamEngine.shared.networkRtt.map { Double($0.rtt) }
+
+        var s = LinkStats()
+        s.rttMs = rtt.map { Int($0.rounded()) }
+        // Glass-to-glass estimate: PC capture+encode, one-way network, iPhone receive+decode.
+        if let rtt { s.latencyMs = Int((v.hostLatencyMs + rtt / 2 + v.pipelineMs).rounded()) }
+        s.fps = shown
+        s.mbps = Double(bytes) * 8 / 1_000_000
+        s.lossPct = lossPct
+        s.lostFrames = lost
+        s.decodeMs = v.decodeMs
+        if let cfg = streamConfig {
+            s.targetFps = cfg.fps
+            s.targetMbps = Double(cfg.bitrateKbps) / 1000
+            s.quality = "\(cfg.height)p\(cfg.fps) \(StreamEngine.shared.video.codecName)"
+        }
+        s.lowered = AppSettings.shared.adaptiveQuality && (adaptive?.level ?? 0) > 0
+        s.band = bandText()
+        linkStats = s
+        if lost > 0 || drops > 0 || lossPct >= 2 {
+            Log.info("link: \(shown) fps, \(lost) lost frames, \(drops) decoder drops, \(String(format: "%.1f", lossPct))% packets repaired, rtt \(s.rttMs ?? -1) ms")
+        }
+
+        guard AppSettings.shared.adaptiveQuality, !adjustingQuality, var a = adaptive else { return }
+        let sample = LinkSample(rttMs: rtt, framesShown: shown, lostFrames: lost, packetLossPct: lossPct,
+                                poorConnection: poorConnection, queueDrops: drops)
+        let change = a.observe(sample, now: ProcessInfo.processInfo.systemUptime)
+        adaptive = a
+        if let step = change {
+            let level = a.level
+            Task { await self.switchQuality(to: step, level: level) }
+        }
+    }
+
+    private func switchQuality(to step: QualityStep, level: Int) async {
+        guard state == .streaming, let h = host, let r = route else { return }
+        qualityOverride = level == 0 ? nil : step
+        Log.info("adaptive quality: level \(level) -> \(step.label)")
+        statusText = level == 0 ? "Wi-Fi is clear again: back to full quality…" : "Wi-Fi is busy: lowering quality to \(step.label)…"
+        await relaunchStream(host: h, route: r)
+    }
+
+    /// Applies changed stream settings (frame rate, codec, resolution, bitrate) right away.
+    func applyStreamSettings() async {
+        adaptive = nil
+        qualityOverride = nil
+        guard state == .streaming, let h = host, let r = route else { return }
+        statusText = "Applying stream settings…"
+        await relaunchStream(host: h, route: r)
+    }
+
+    /// Turning adaptive quality off while the stream is lowered goes straight back to full quality.
+    func adaptiveQualityChanged(_ on: Bool) async {
+        if !on && qualityOverride != nil { await applyStreamSettings() }
+    }
+
+    /// Restarts only the video/audio stream (the control channel stays up). Sunshine can't change
+    /// bitrate or frame rate inside a running stream, so this is how quality changes take effect.
+    private func relaunchStream(host h: SavedHost, route r: Route) async {
+        adjustingQuality = true
+        statsWatch?.cancel()
+        await StreamEngine.shared.stop()
+        state = .negotiating
+        do {
+            try await startStream(host: h, ip: r.ip, remote: r.kind == .internet)
+        } catch {
+            adjustingQuality = false
+            scheduleRetry(.other(error.localizedDescription))
+        }
+    }
+
+    private func refreshNetInfo() async {
+        guard let agent, let r = try? await agent.call("net.status", timeout: 4) else { return }
+        netInfo = r
+        linkStats.band = bandText()
+        if let pub = r["publicNetwork"] as? Bool, pub {
+            Log.warn("PC says its network is Public: Windows Firewall may block parts of the stream")
+        }
+    }
+
+    /// What the iPhone is connected through. The hotspot band is exact (the iPhone is on the PC's
+    /// own access point); on a router it's the PC's Wi-Fi band, usually the same network.
+    private func bandText() -> String {
+        guard let r = route else { return "" }
+        if r.kind == .internet { return "Internet" }
+        if r.ip.hasPrefix("192.168.137."), let hs = netInfo["hotspot"] as? [String: Any], hs["on"] as? Bool == true {
+            let b = hs["band"] as? String ?? ""
+            return b.isEmpty ? "PC hotspot" : "PC hotspot \(b)"
+        }
+        if let w = netInfo["wifi"] as? [String: Any], w["connected"] as? Bool == true, let b = w["band"] as? String, !b.isEmpty {
+            return "Wi-Fi \(b) (PC)"
+        }
+        return netInfo.isEmpty ? "Local network" : "PC on cable"
+    }
+
     var diagnostics: String {
         var parts: [String] = []
         if let r = route { parts.append(r.kind == .lan ? "LAN" : "Internet") }
@@ -687,4 +832,21 @@ struct AudioState {
         if let v = h["volume"] as? Double { volume = v }
         if let m = h["muted"] as? Bool { muted = m }
     }
+}
+
+/// Numbers shown by the stats overlay. All measured, none estimated except `latencyMs` (sum of
+/// the measured parts, labelled "≈").
+struct LinkStats: Equatable {
+    var rttMs: Int?
+    var latencyMs: Int?
+    var fps = 0
+    var targetFps = 0
+    var mbps = 0.0
+    var targetMbps = 0.0
+    var lossPct = 0.0
+    var lostFrames = 0
+    var decodeMs = 0.0
+    var band = ""
+    var quality = ""
+    var lowered = false
 }
