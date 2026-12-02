@@ -7,6 +7,29 @@
 
 namespace orion {
 
+static constexpr size_t kMaxClipboard = 1u << 20;
+
+// Strict UTF-8 check (no overlongs, surrogates or code points past U+10FFFF).
+static bool validUtf8(const std::string& s) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned c = p[i];
+        size_t len = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+        if (!len || i + len > n) return false;
+        uint32_t cp = len == 1 ? c : len == 2 ? (c & 0x1F) : len == 3 ? (c & 0x0F) : (c & 0x07);
+        for (size_t k = 1; k < len; k++) {
+            if ((p[i + k] & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (p[i + k] & 0x3F);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || cp > 0x10FFFF ||
+            (cp >= 0xD800 && cp <= 0xDFFF))
+            return false;
+        i += len;
+    }
+    return true;
+}
+
 static const char* kCrockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 static const std::set<std::string> kAllPerms = {"input", "files", "power", "display"};
 
@@ -90,8 +113,9 @@ bool Agent::saveTrust() {
 bool Agent::start(uint16_t port, const std::string& bindIp) {
     if (!crypto::init() || !loadState()) return false;
     p_.setEventSink([this](const json& ev) { broadcast(ev); });
-    for (const char* k : {"downloads", "documents", "pictures", "videos", "desktop"})
-        if (auto r = p_.folder(k)) cleanupStalePartials(*r);
+    for (const auto& k : destinationKeys())
+        if (auto r = resolveDestination([this](const std::string& key) { return p_.folder(key); }, k, false))
+            cleanupStalePartials(*r);
     stopping_ = false;
     graceThread_ = std::thread([this] {
         std::unique_lock<std::mutex> lk(mu_);
@@ -324,11 +348,12 @@ void Agent::runSession(std::shared_ptr<TlsConnection> conn, TrustedDevice dev) {
     try { sunshine = p_.sunshineInfo(); } catch (...) { sunshine = json::object(); }
     writeMessage(*conn, json{{"t", "hello.ok"}, {"re", m.id()}, {"hostId", hostId_}, {"hostName", p_.hostName()}, {"sid", sid},
                              {"agentVersion", ORION_VERSION}, {"perms", dev.perms}, {"sunshine", sunshine}, {"privacy", privacy},
-                             {"caps", {"power", "display", "privacy", "audio", "files", "devices"}}});
+                             {"caps", {"power", "display", "privacy", "audio", "files", "devices", "clipboard"}}});
     OLOGI("%s session started for '%s' from %s", s->control ? "control" : "files", dev.name.c_str(), conn->peerAddress().c_str());
 
     conn->setIdleTimeoutMs(s->control ? 20000 : 60000);  // control: 5 s pings, 20 s watchdog
-    UploadReceiver uploads([this](const std::string& k) { return p_.folder(k); });
+    UploadReceiver uploads([this](const std::string& k) { return p_.folder(k); },
+                           [this](const fs::path& f, int64_t c, int64_t m) { p_.setFileTimes(f, c, m); });
     double tokens = 200;
     uint64_t lastRefill = monotonicMs();
     for (;;) {
@@ -433,7 +458,7 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
     if (t == "privacy.set") {
         need("display");
         bool active = m.h.value("active", false);
-        json r = p_.privacySet(active);
+        json r = p_.privacySet(active, m.h.value("method", std::string("auto")));
         {
             std::lock_guard<std::mutex> lk(mu_);
             privacyOwner_ = active ? dev.fingerprint : "";
@@ -443,6 +468,22 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
     }
     if (t == "audio.get") return okFor(m, p_.audioGet());
     if (t == "audio.set") { need("input"); return okFor(m, p_.audioSet(m.h)); }
+    // Clipboard sync (text, UTF-8 in the message body: headers are limited to 64 KB).
+    if (t == "clipboard.get") {
+        need("input");
+        std::string text = p_.clipboardGet();
+        if (text.size() > kMaxClipboard) throw ApiError("too_large", "The PC's clipboard holds more than 1 MB of text.");
+        writeMessage(c, okFor(m, {{"bytes", text.size()}}), reinterpret_cast<const uint8_t*>(text.data()), text.size());
+        return nullptr;
+    }
+    if (t == "clipboard.set") {
+        need("input");
+        if (m.body.size() > kMaxClipboard) throw ApiError("too_large", "Clipboard text is limited to 1 MB.");
+        std::string text(m.body.begin(), m.body.end());
+        if (!validUtf8(text)) throw ApiError("invalid", "clipboard text must be UTF-8");
+        p_.clipboardSet(text);
+        return okFor(m);
+    }
     if (t == "sunshine.configure") { need("display"); return okFor(m, p_.sunshineConfigure(m.h)); }
     if (t == "sunshine.pair") {
         // Self-healing: an already-trusted device can re-pair its stream if Sunshine lost the
@@ -476,8 +517,18 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
     if (t == "file.chunk") { up.chunk(m.h, m.body); return nullptr; }
     if (t == "file.end") { json r = up.end(m.h); r["re"] = m.id(); broadcast({{"t", "event.transfer"}, {"done", r}}); return r; }
     if (t == "file.cancel") { up.cancel(m.h); return okFor(m); }
+    if (t == "file.reveal") {  // "Show on PC": opens Explorer at the folder, with the file selected
+        auto root = resolveDestination([this](const std::string& key) { return p_.folder(key); },
+                                       m.h.value("dir", std::string("downloads")), true);
+        if (!root) throw ApiError("not_found", "folder unavailable");
+        auto target = paths::resolveUnder(*root, m.h.value("path", std::string()));
+        if (!target || !fs::exists(*target)) throw ApiError("not_found", "file not found on the PC");
+        if (!p_.reveal(*target, fs::is_regular_file(*target))) throw ApiError("unsupported", "could not open Explorer");
+        return okFor(m);
+    }
     if (t == "file.list" || t == "file.get") {
-        auto root = p_.folder(m.h.value("dir", std::string("downloads")));
+        auto root = resolveDestination([this](const std::string& key) { return p_.folder(key); },
+                                       m.h.value("dir", std::string("downloads")), t == "file.list");
         if (!root) throw ApiError("not_found", "folder unavailable");
         auto target = paths::resolveUnder(*root, m.h.value("path", std::string()));
         if (!target) throw ApiError("invalid", "path rejected");

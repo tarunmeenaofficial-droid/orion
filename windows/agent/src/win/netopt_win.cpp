@@ -135,32 +135,9 @@ json WifiTuning::apply() {
     json r = json::object();
     recoverFromCrash();
 
-    // 1) Power plan: wireless adapter power saving -> Maximum Performance (AC and battery).
-    r["powerSaving"] = "unchanged";
-    GUID* scheme = nullptr;
-    if (!powerChanged_ && PowerGetActiveScheme(nullptr, &scheme) == ERROR_SUCCESS) {
-        DWORD ac = 0, dc = 0;
-        bool okAc = PowerReadACValueIndex(nullptr, scheme, &kWirelessSubgroup, &kWirelessPowerSaving, &ac) == ERROR_SUCCESS;
-        bool okDc = PowerReadDCValueIndex(nullptr, scheme, &kWirelessSubgroup, &kWirelessPowerSaving, &dc) == ERROR_SUCCESS;
-        if (okAc && okDc && (ac != 0 || dc != 0)) {
-            // Remember the original values on disk before touching anything (crash safety).
-            std::ofstream(restoreFile()) << json{{"scheme", guidStr(*scheme)}, {"ac", ac}, {"dc", dc}}.dump();
-            if (writePower(*scheme, 0, 0)) {
-                powerChanged_ = true;
-                r["powerSaving"] = "off";
-                OLOGI("wifi: adapter power saving -> Maximum Performance (was AC %lu / DC %lu)", ac, dc);
-            } else {
-                std::error_code ec;
-                std::filesystem::remove(restoreFile(), ec);
-                errors.push_back("power plan could not be changed");
-            }
-        } else if (okAc && okDc) {
-            r["powerSaving"] = "already off";
-        }
-        LocalFree(scheme);
-    } else if (powerChanged_) {
-        r["powerSaving"] = "off";
-    }
+    // 1) Adapter power saving is switched off only while an iPhone is connected (setStreaming), so
+    //    the laptop's battery life is unaffected the rest of the time.
+    r["powerSaving"] = powerChanged_ ? "off" : "while streaming";
 
     // 2) Media streaming mode on every Wi-Fi interface (held for as long as the handle is open).
     int streaming = 0;
@@ -194,31 +171,74 @@ json WifiTuning::apply() {
 // Background scans make the radio leave its channel every ~60 s for 50-100 ms: the classic periodic
 // lag spike. They're turned off only while an iPhone is actually connected, so Windows can still
 // roam and refresh its network list the rest of the time.
+// Power plan: wireless adapter power saving -> Maximum Performance (AC and battery). Caller holds mu_.
+void WifiTuning::powerSavingOff(json& errors) {
+    if (powerChanged_) return;
+    GUID* scheme = nullptr;
+    if (PowerGetActiveScheme(nullptr, &scheme) != ERROR_SUCCESS) return;
+    DWORD ac = 0, dc = 0;
+    bool okAc = PowerReadACValueIndex(nullptr, scheme, &kWirelessSubgroup, &kWirelessPowerSaving, &ac) == ERROR_SUCCESS;
+    bool okDc = PowerReadDCValueIndex(nullptr, scheme, &kWirelessSubgroup, &kWirelessPowerSaving, &dc) == ERROR_SUCCESS;
+    if (okAc && okDc && (ac != 0 || dc != 0)) {
+        // Remember the original values on disk before touching anything (crash safety).
+        std::ofstream(restoreFile()) << json{{"scheme", guidStr(*scheme)}, {"ac", ac}, {"dc", dc}}.dump();
+        if (writePower(*scheme, 0, 0)) {
+            powerChanged_ = true;
+            OLOGI("wifi: adapter power saving -> Maximum Performance while streaming (was AC %lu / DC %lu)", ac, dc);
+        } else {
+            std::error_code ec;
+            std::filesystem::remove(restoreFile(), ec);
+            errors.push_back("power plan could not be changed");
+        }
+    }
+    LocalFree(scheme);
+}
+
+// Caller holds mu_.
+void WifiTuning::powerSavingRestore() {
+    if (!powerChanged_) return;
+    recoverFromCrash();  // the file holds the original values
+    powerChanged_ = false;
+    OLOGI("wifi: adapter power saving restored");
+}
+
+// While an iPhone is connected: adapter power saving off and background scans paused (they make the
+// radio leave its channel every ~60 s for 50-100 ms: the classic periodic lag spike). Both go back
+// when no iPhone is connected, so Windows can roam and the battery lasts as usual.
 void WifiTuning::setStreaming(bool active) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!wlan_ || active == !scanOffIfaces_.empty()) return;
+    if (active == streaming_) return;
+    streaming_ = active;
     if (active) {
+        json errors = json::array();
+        powerSavingOff(errors);
+        for (auto& e : errors) OLOGW("wifi tuning: %s", e.get<std::string>().c_str());
         PWLAN_INTERFACE_INFO_LIST list = nullptr;
-        if (WlanEnumInterfaces((HANDLE)wlan_, nullptr, &list) != ERROR_SUCCESS) return;
-        for (DWORD i = 0; i < list->dwNumberOfItems; i++) {
-            const GUID& g = list->InterfaceInfo[i].InterfaceGuid;
-            BOOL off = FALSE;
-            DWORD e = WlanSetInterface((HANDLE)wlan_, &g, wlan_intf_opcode_background_scan_enabled, sizeof off, &off, nullptr);
-            if (e == ERROR_SUCCESS) scanOffIfaces_.push_back(guidStr(g));
-            else OLOGD("wifi: background scan stays on (%s)", lastErrorText(e).c_str());
+        if (wlan_ && WlanEnumInterfaces((HANDLE)wlan_, nullptr, &list) == ERROR_SUCCESS) {
+            for (DWORD i = 0; i < list->dwNumberOfItems; i++) {
+                const GUID& g = list->InterfaceInfo[i].InterfaceGuid;
+                BOOL off = FALSE;
+                DWORD e = WlanSetInterface((HANDLE)wlan_, &g, wlan_intf_opcode_background_scan_enabled, sizeof off, &off, nullptr);
+                if (e == ERROR_SUCCESS) scanOffIfaces_.push_back(guidStr(g));
+                else OLOGD("wifi: background scan stays on (%s)", lastErrorText(e).c_str());
+            }
+            WlanFreeMemory(list);
+            if (!scanOffIfaces_.empty()) OLOGI("wifi: background scanning paused while streaming");
         }
-        WlanFreeMemory(list);
-        if (!scanOffIfaces_.empty()) OLOGI("wifi: background scanning paused while streaming");
     } else {
-        for (auto& s : scanOffIfaces_) {
-            GUID g;
-            BOOL on = TRUE;
-            if (guidParse(s, &g)) WlanSetInterface((HANDLE)wlan_, &g, wlan_intf_opcode_background_scan_enabled, sizeof on, &on, nullptr);
+        if (wlan_) {
+            for (auto& s : scanOffIfaces_) {
+                GUID g;
+                BOOL on = TRUE;
+                if (guidParse(s, &g)) WlanSetInterface((HANDLE)wlan_, &g, wlan_intf_opcode_background_scan_enabled, sizeof on, &on, nullptr);
+            }
+            if (!scanOffIfaces_.empty()) OLOGI("wifi: background scanning resumed");
         }
         scanOffIfaces_.clear();
-        OLOGI("wifi: background scanning resumed");
+        powerSavingRestore();
     }
-    last_["backgroundScanOff"] = active;
+    last_["backgroundScanOff"] = !scanOffIfaces_.empty();
+    last_["powerSaving"] = powerChanged_ ? "off" : "while streaming";
 }
 
 void WifiTuning::restore() {
@@ -233,11 +253,8 @@ void WifiTuning::restore() {
         WlanCloseHandle((HANDLE)wlan_, nullptr);  // media streaming mode reverts with the handle
         wlan_ = nullptr;
     }
-    if (powerChanged_) {
-        recoverFromCrash();  // the file holds the original values
-        powerChanged_ = false;
-        OLOGI("wifi: adapter power saving restored");
-    }
+    powerSavingRestore();
+    streaming_ = false;
 }
 
 json WifiTuning::state() const {
@@ -364,40 +381,49 @@ Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' } | Fo
 // ---------------------------------------------------------------- loopback adapter (offline hotspot)
 bool loopbackAdapterPresent() { return !ignoredAdapters(true).empty(); }
 
-unsigned long installLoopbackAdapter(std::string* message) {
-    wchar_t win[MAX_PATH];
-    GetWindowsDirectoryW(win, MAX_PATH);
-    std::wstring inf = std::wstring(win) + L"\\INF\\netloop.inf";
+// Creates a root-enumerated device and installs its driver from `inf` (what devcon.exe install
+// does). Needs admin. Windows shows its own "install this device software?" prompt for drivers
+// that aren't Microsoft-signed.
+unsigned long installRootDevice(const std::wstring& inf, const std::wstring& hardwareId, std::string* message) {
     GUID cls;
     wchar_t className[64];  // MAX_CLASS_NAME_LEN is 32
     auto fail = [&](const char* step) {
         DWORD e = GetLastError();
         if (message) *message = std::string(step) + ": " + lastErrorText(e);
-        OLOGE("loopback install: %s: %s", step, lastErrorText(e).c_str());
+        OLOGE("device install (%s): %s: %s", narrow(hardwareId).c_str(), step, lastErrorText(e).c_str());
         return e ? e : (DWORD)ERROR_GEN_FAILURE;
     };
-    if (!SetupDiGetINFClassW(inf.c_str(), &cls, className, 64, nullptr)) return fail("netloop.inf not found");
+    if (!SetupDiGetINFClassW(inf.c_str(), &cls, className, 64, nullptr)) return fail("driver .inf not found");
     HDEVINFO set = SetupDiCreateDeviceInfoList(&cls, nullptr);
     if (set == INVALID_HANDLE_VALUE) return fail("device list");
     SP_DEVINFO_DATA dev{};
     dev.cbSize = sizeof dev;
     unsigned long rc = 0;
-    static const wchar_t hwid[] = L"*MSLOOP\0";  // REG_MULTI_SZ: the literal's own NUL ends the list
+    std::vector<wchar_t> hwid(hardwareId.begin(), hardwareId.end());
+    hwid.push_back(0);
+    hwid.push_back(0);  // REG_MULTI_SZ
     if (!SetupDiCreateDeviceInfoW(set, className, &cls, nullptr, nullptr, DICD_GENERATE_ID, &dev)) rc = fail("create device");
-    else if (!SetupDiSetDeviceRegistryPropertyW(set, &dev, SPDRP_HARDWAREID, (const BYTE*)hwid, sizeof hwid)) rc = fail("hardware id");
+    else if (!SetupDiSetDeviceRegistryPropertyW(set, &dev, SPDRP_HARDWAREID, (const BYTE*)hwid.data(), (DWORD)(hwid.size() * sizeof(wchar_t))))
+        rc = fail("hardware id");
     else if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &dev)) rc = fail("register device");
     else {
         BOOL reboot = FALSE;
-        if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, L"*MSLOOP", inf.c_str(), INSTALLFLAG_FORCE, &reboot)) {
+        if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, hardwareId.c_str(), inf.c_str(), INSTALLFLAG_FORCE, &reboot)) {
             rc = fail("install driver");
             SetupDiCallClassInstaller(DIF_REMOVE, set, &dev);
         } else {
-            OLOGI("loopback adapter installed%s", reboot ? " (Windows asks for a restart)" : "");
+            OLOGI("device %s installed%s", narrow(hardwareId).c_str(), reboot ? " (Windows asks for a restart)" : "");
             if (message) *message = reboot ? "Installed. Windows asks for a restart." : "Installed.";
         }
     }
     SetupDiDestroyDeviceInfoList(set);
     return rc;
+}
+
+unsigned long installLoopbackAdapter(std::string* message) {
+    wchar_t win[MAX_PATH];
+    GetWindowsDirectoryW(win, MAX_PATH);
+    return installRootDevice(std::wstring(win) + L"\\INF\\netloop.inf", L"*MSLOOP", message);
 }
 
 bool installLoopbackElevated(std::string* message) {

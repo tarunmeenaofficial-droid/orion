@@ -8,6 +8,7 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <iphlpapi.h>
 #include <powrprof.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <wincrypt.h>
 #include <ws2tcpip.h>
@@ -97,6 +98,32 @@ std::optional<std::filesystem::path> WinPlatform::folder(const std::string& key)
     return r;
 }
 
+// Photo taken / file modified on the iPhone -> Windows "Date created" and "Date modified", so
+// Explorer and Photos sort received originals by when they were shot, not when they arrived.
+void WinPlatform::setFileTimes(const std::filesystem::path& file, int64_t createdMs, int64_t modifiedMs) {
+    auto toFt = [](int64_t ms) {
+        ULARGE_INTEGER u;
+        u.QuadPart = (ULONGLONG)(ms + 11644473600000LL) * 10000ULL;  // 100 ns ticks since 1601
+        FILETIME ft;
+        ft.dwLowDateTime = u.LowPart;
+        ft.dwHighDateTime = u.HighPart;
+        return ft;
+    };
+    HANDLE h = CreateFileW(file.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    FILETIME c = toFt(createdMs ? createdMs : modifiedMs), m = toFt(modifiedMs ? modifiedMs : createdMs);
+    SetFileTime(h, &c, nullptr, &m);
+    CloseHandle(h);
+}
+
+bool WinPlatform::reveal(const std::filesystem::path& target, bool select) {
+    std::wstring args = select ? L"/select,\"" + target.wstring() + L"\"" : L"\"" + target.wstring() + L"\"";
+    AllowSetForegroundWindow(ASFW_ANY);  // let Explorer come to the front
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    return (INT_PTR)r > 32;
+}
+
 std::vector<std::string> WinPlatform::localAddresses() {
     std::vector<std::string> lan, tailscale;
     ULONG size = 32 * 1024;
@@ -156,6 +183,8 @@ json WinPlatform::power(const std::string& action) {
 }
 
 json WinPlatform::displaySet(const json& req) {
+    if (req.value("restore", false)) return display_->restoreOriginal();
+    if (req.contains("primaryId")) return display_->setPrimary(req.value("primaryId", ""));
     if (req.contains("mode")) return display_->setTopology(req.value("mode", ""));
     return display_->setMode(req.value("displayId", ""), req.value("width", 0), req.value("height", 0), req.value("refreshHz", 0));
 }
@@ -258,6 +287,56 @@ void WinPlatform::wakeDisplay() {
     in[0].mi.dx = 1;
     in[1].mi.dx = -1;
     SendInput(2, in, sizeof(INPUT));
+}
+
+}  // namespace orion::win
+
+// ---------------------------------------------------------------- clipboard (text)
+namespace orion::win {
+namespace {
+// Another app may hold the clipboard for a moment: retry briefly.
+bool openClipboardRetry() {
+    for (int i = 0; i < 20; i++) {
+        if (OpenClipboard(nullptr)) return true;
+        Sleep(25);
+    }
+    return false;
+}
+}  // namespace
+
+std::string WinPlatform::clipboardGet() {
+    if (!openClipboardRetry()) throw ApiError("busy", "The PC's clipboard is in use by another app. Try again.");
+    std::string out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* w = static_cast<const wchar_t*>(GlobalLock(h))) {
+            size_t n = wcsnlen(w, GlobalSize(h) / sizeof(wchar_t));
+            out = narrow(std::wstring(w, n));
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+void WinPlatform::clipboardSet(const std::string& text) {
+    std::wstring w = widen(text);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+    if (!mem) throw ApiError("internal", "out of memory");
+    if (auto* p = static_cast<wchar_t*>(GlobalLock(mem))) {
+        memcpy(p, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(mem);
+    }
+    if (!openClipboardRetry()) {
+        GlobalFree(mem);
+        throw ApiError("busy", "The PC's clipboard is in use by another app. Try again.");
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+        GlobalFree(mem);  // ownership passes to the system only on success
+        CloseClipboard();
+        throw ApiError("internal", "Couldn't set the PC's clipboard.");
+    }
+    CloseClipboard();
 }
 
 }  // namespace orion::win

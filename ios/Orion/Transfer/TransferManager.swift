@@ -2,14 +2,45 @@ import CryptoKit
 import Foundation
 import Observation
 import Photos
+import UIKit
 
 /// Byte-exact file transfer with the Orion Agent over a dedicated mTLS connection (separate
-/// from control traffic). Nothing is reported as done before the SHA-256 matches on the receiver.
+/// from control traffic). Nothing is reported as done before the SHA-256 computed on the iPhone
+/// matches both what the PC received and the file read back from the PC's disk.
+///
+/// iPhone → PC is single-pass: the original is read once (straight from the Photos library or the
+/// Files app, no temporary copy on the phone), hashed and sent at the same time; the checksum goes
+/// with `file.end`. Interrupted transfers resume where the PC's partial file ends.
 @Observable
 @MainActor
 final class TransferManager {
     enum Direction { case toPC, toPhone }
     enum Status: Equatable { case queued, hashing, sending, receiving, paused, verifying, done, failed(String), cancelled }
+    /// What the user chose to send; decides the folder on the PC (inside Downloads).
+    enum Category: String {
+        case videos = "iphone-videos", images = "iphone-images", files = "iphone-files"
+        var folderName: String {
+            switch self {
+            case .videos: return "iPhone Videos"
+            case .images: return "iPhone Images"
+            case .files: return "iPhone Files"
+            }
+        }
+    }
+
+    /// Pause/cancel requests, readable from the sending thread.
+    final class Flags: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _pause = false, _cancel = false
+        var pause: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return _pause }
+            set { lock.lock(); _pause = newValue; lock.unlock() }
+        }
+        var cancel: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return _cancel }
+            set { lock.lock(); _cancel = newValue; lock.unlock() }
+        }
+    }
 
     @Observable
     final class Item: Identifiable {
@@ -23,7 +54,8 @@ final class TransferManager {
         var bytesPerSecond: Double = 0
         var resultPath: String?
         var verified = false
-        var sha256: String?  // computed once, before connecting (large files can take a while)
+        var sha256: String?
+        var note: String?           // e.g. "Connection lost – retrying in 8 s"
         // Source/destination on the phone.
         var localURL: URL?
         var securityScoped = false
@@ -31,6 +63,17 @@ final class TransferManager {
         var remoteDir = "downloads"
         var remotePath = ""
         var dest = "downloads"
+        var resource: PHAssetResource?  // photo-library original, streamed from Photos
+        var assetId: String?
+        var prepProgress: Double?   // iCloud download progress of the original
+        var createdMs: Int64 = 0    // photo taken / file created (kept on the PC)
+        var modifiedMs: Int64 = 0
+        var savedFolder: String?    // "iPhone Videos" etc. as reported by the PC
+        var savedName: String?      // final name on the PC ("IMG_1234 (1).HEIC" if the name was taken)
+        var deletedFromPhone = false
+        var autoRetries = 0
+        var retryAt: Date?
+        let flags = Flags()
         init(tid: String, direction: Direction, name: String, size: Int64) {
             self.tid = tid
             self.direction = direction
@@ -42,10 +85,9 @@ final class TransferManager {
     }
 
     var items: [Item] = []
-    var destination = "downloads"
+    let history = TransferHistory()
     private var worker: Task<Void, Never>?
-    private var pauseRequested = Set<UUID>()
-    private var cancelRequested = Set<UUID>()
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     static var receivedFolder: URL {
         let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Received", isDirectory: true)
@@ -53,63 +95,124 @@ final class TransferManager {
         return d
     }
 
+    var doneCount: Int { items.filter { $0.status == .done }.count }
+    var pendingCount: Int {
+        items.filter {
+            switch $0.status {
+            case .queued, .hashing, .sending, .receiving, .verifying, .paused: return true
+            default: return false
+            }
+        }.count
+    }
+
     // MARK: Queueing
 
+    /// Files from the Files app go to Downloads\iPhone Files, byte for byte, with their dates.
     func enqueueFiles(_ urls: [URL], scoped: Bool) {
         for u in urls {
-            let size = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-            let it = Item(tid: Self.newTid(), direction: .toPC, name: u.lastPathComponent, size: size)
+            let scopedNow = scoped && u.startAccessingSecurityScopedResource()
+            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey])
+            if scopedNow { u.stopAccessingSecurityScopedResource() }
+            let it = Item(tid: Self.newTid(), direction: .toPC, name: u.lastPathComponent, size: Int64(v?.fileSize ?? 0))
             it.localURL = u
             it.securityScoped = scoped
-            it.dest = destination
+            it.dest = Category.files.rawValue
+            it.createdMs = Self.ms(v?.creationDate)
+            it.modifiedMs = Self.ms(v?.contentModificationDate ?? v?.creationDate)
             items.append(it)
         }
         kick()
     }
 
-    /// Exports the *original* resources of photo library assets (HEIC/DNG/ProRes/MOV, Live Photo
-    /// paired video, edited versions marked as such) to temp files, then queues them.
-    func enqueueAssets(_ identifiers: [String], includeLivePhotoVideo: Bool = true) {
+    static func ms(_ d: Date?) -> Int64 { d.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0 }
+
+    /// Queues the *original* resources of photo library assets: the exact HEIC / JPEG / DNG (ProRAW)
+    /// / MOV (HEVC, ProRes, Dolby Vision, HDR) bytes the camera wrote, never a preview, thumbnail or
+    /// "Most Compatible" conversion (those come from PHImageManager, which isn't used here). Full
+    /// EXIF/GPS metadata and the original file name come along. A Live Photo's video goes with its
+    /// picture (same name, .MOV); an edited photo sends the untouched original plus the edit as
+    /// "(edited)". Videos → Downloads\iPhone Videos, photos → Downloads\iPhone Images.
+    func enqueueAssets(_ identifiers: [String]) {
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
-        var resources: [(PHAssetResource, String)] = []
         assets.enumerateObjects { asset, _, _ in
+            let category: Category = asset.mediaType == .video ? .videos : .images
+            let taken = Self.ms(asset.creationDate)
             for r in PHAssetResource.assetResources(for: asset) {
+                var name = r.originalFilename
+                var modified = taken
                 switch r.type {
-                case .photo, .video, .alternatePhoto:
-                    resources.append((r, r.originalFilename))
-                case .pairedVideo where includeLivePhotoVideo:
-                    resources.append((r, r.originalFilename))
-                case .fullSizePhoto, .fullSizeVideo:  // the user's edited version, kept distinct from the original
-                    let n = (r.originalFilename as NSString)
-                    resources.append((r, "\(n.deletingPathExtension) (edited).\(n.pathExtension)"))
-                default: break
+                case .photo, .video, .alternatePhoto, .pairedVideo:
+                    break
+                case .fullSizePhoto, .fullSizeVideo:  // the user's edit, kept apart from the untouched original
+                    let n = r.originalFilename as NSString
+                    name = "\(n.deletingPathExtension) (edited).\(n.pathExtension)"
+                    modified = Self.ms(asset.modificationDate) == 0 ? taken : Self.ms(asset.modificationDate)
+                default:
+                    continue
                 }
+                let it = Item(tid: Self.newTid(), direction: .toPC, name: name, size: Self.resourceSize(r) ?? 0)
+                it.dest = category.rawValue
+                it.resource = r
+                it.assetId = asset.localIdentifier
+                it.createdMs = taken
+                it.modifiedMs = modified
+                self.items.append(it)
             }
         }
-        for (r, name) in resources {
-            let it = Item(tid: Self.newTid(), direction: .toPC, name: name, size: 0)  // real size known after export
-            it.dest = r.type == .video || r.type == .pairedVideo || r.type == .fullSizeVideo ? "videos" : (destination == "downloads" ? "pictures" : destination)
-            it.status = .queued
-            items.append(it)
-            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(it.tid).appendingPathComponent(name)
-            try? FileManager.default.createDirectory(at: tmp.deletingLastPathComponent(), withIntermediateDirectories: true)
-            it.status = .hashing
-            let opts = PHAssetResourceRequestOptions()
-            opts.isNetworkAccessAllowed = true  // iCloud originals are downloaded (user started this transfer)
-            PHAssetResourceManager.default().writeData(for: r, toFile: tmp, options: opts) { [weak self] err in
-                Task { @MainActor in
-                    if let err {
-                        it.status = .failed("Couldn't read the original: \(err.localizedDescription)")
-                    } else {
-                        it.localURL = tmp
-                        it.cleanupAfter = true
-                        it.size = (try? tmp.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? it.size
-                        it.status = .queued
-                        self?.kick()
-                    }
-                }
+        kick()
+    }
+
+    /// Size of an original as recorded by Photos (also for originals that are only in iCloud).
+    /// Not public API, so it's read defensively; without it the original is exported to a
+    /// temporary file first.
+    nonisolated static func resourceSize(_ r: PHAssetResource) -> Int64? {
+        guard r.responds(to: NSSelectorFromString("fileSize")) else { return nil }
+        if let n = r.value(forKey: "fileSize") as? NSNumber, n.int64Value > 0 { return n.int64Value }
+        return nil
+    }
+
+    /// Fallback when the size isn't known up front: write the original to a temporary file.
+    private func export(_ it: Item, _ r: PHAssetResource) async throws -> URL {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(it.tid).appendingPathComponent(it.name)
+        try? FileManager.default.removeItem(at: tmp.deletingLastPathComponent())
+        try FileManager.default.createDirectory(at: tmp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let opts = PHAssetResourceRequestOptions()
+        opts.isNetworkAccessAllowed = true  // the user asked for the original: fetch it from iCloud if needed
+        opts.progressHandler = { p in Task { @MainActor in it.prepProgress = p } }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            PHAssetResourceManager.default().writeData(for: r, toFile: tmp, options: opts) { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
             }
         }
+        it.prepProgress = nil
+        return tmp
+    }
+
+    /// Photo library items whose every original reached the PC and verified (SHA-256 on the wire
+    /// and re-read from the PC's disk). Only these may be offered for deletion.
+    var verifiedAssetIds: [String] {
+        var ok: [String: Bool] = [:]
+        for it in items {
+            guard let id = it.assetId, !it.deletedFromPhone else { continue }
+            ok[id] = (ok[id] ?? true) && it.status == .done && it.verified
+        }
+        return ok.filter(\.value).map(\.key).sorted()
+    }
+
+    /// Deletes verified originals from the iPhone, only when the user taps the button. iOS shows its
+    /// own confirmation, and deleted items stay in Photos › Recently Deleted for 30 days.
+    func deleteVerifiedFromPhotos() async throws -> Int {
+        let ids = verifiedAssetIds
+        guard !ids.isEmpty else { return 0 }
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(assets)
+        }
+        for it in items {
+            if let id = it.assetId, ids.contains(id) { it.deletedFromPhone = true }
+        }
+        Log.info("transfer: deleted \(ids.count) verified originals from the iPhone (Recently Deleted keeps them 30 days)")
+        return ids.count
     }
 
     func enqueueDownload(dir: String, path: String, name: String, size: Int64) {
@@ -120,14 +223,21 @@ final class TransferManager {
         kick()
     }
 
-    func pause(_ it: Item) { pauseRequested.insert(it.id) }
+    func pause(_ it: Item) { it.flags.pause = true }
     func resume(_ it: Item) {
-        pauseRequested.remove(it.id)
-        if it.status == .paused { it.status = .queued }
+        it.flags.pause = false
+        it.flags.cancel = false
+        it.autoRetries = 0
+        it.retryAt = nil
+        it.note = nil
+        switch it.status {
+        case .paused, .failed: it.status = .queued
+        default: break
+        }
         kick()
     }
     func cancel(_ it: Item) {
-        cancelRequested.insert(it.id)
+        it.flags.cancel = true
         if it.status == .queued || it.status == .paused { it.status = .cancelled }
     }
     func clearFinished() {
@@ -139,42 +249,93 @@ final class TransferManager {
         }
     }
 
+    /// Opens the folder on the PC's screen (Explorer), with the file selected when given.
+    func revealOnPC(dest: String, name: String?) async throws {
+        guard let agent = SessionModel.shared.agent else { throw AgentError.closed }
+        _ = try await agent.call("file.reveal", ["dir": dest, "path": name ?? ""])
+    }
+
     private static func newTid() -> String { "tid-" + UUID().uuidString.lowercased() }
 
     // MARK: Worker
 
     private func kick() {
         guard worker == nil else { return }
+        // Keep going for a while if the iPhone is locked or the app is switched mid-transfer.
+        if backgroundTask == .invalid {
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "orion.transfer") { [weak self] in
+                Task { @MainActor in self?.endBackgroundTask() }
+            }
+        }
         worker = Task { await runQueue() }
     }
 
+    private func endBackgroundTask() {
+        if backgroundTask != .invalid { UIApplication.shared.endBackgroundTask(backgroundTask) }
+        backgroundTask = .invalid
+    }
+
+    /// Network trouble is retried automatically (the PC keeps the partial file, so nothing is sent
+    /// twice); a wrong checksum, a full disk or a missing file is not.
+    private static func retryable(_ e: Error) -> Bool {
+        if let a = e as? AgentError { return !["checksum", "no_space", "permission", "invalid", "not_found", "cancelled"].contains(a.code) }
+        if (e as NSError).domain == PHPhotosErrorDomain { return (e as NSError).code == PHPhotosError.networkAccessRequired.rawValue }
+        return true
+    }
+
     private func runQueue() async {
-        defer { worker = nil }
-        while let it = items.first(where: { $0.status == .queued && $0.localURL != nil || $0.status == .queued && $0.direction == .toPhone }) {
+        defer {
+            worker = nil
+            endBackgroundTask()
+        }
+        while true {
+            let now = Date()
+            guard let it = items.first(where: { $0.status == .queued && ($0.retryAt ?? now) <= now }) else {
+                // Only items waiting for an automatic retry left: wait for the next one.
+                guard items.contains(where: { $0.status == .queued }) else { return }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            it.retryAt = nil
+            it.note = nil
             guard let host = SessionModel.shared.host, let route = SessionModel.shared.route else {
-                it.status = .failed("Not connected to the PC.")
+                scheduleRetry(it, AgentError(code: "closed", message: "Not connected to the PC."))
                 continue
             }
             do {
-                if it.direction == .toPC, it.sha256 == nil, let url = it.localURL {
-                    it.status = .hashing
-                    let scoped = it.securityScoped && url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    it.sha256 = try await Task.detached(priority: .utility) { try TransferManager.sha256(of: url) }.value
-                }
                 let client = try await AgentClient.connect(host: route.ip, port: host.agentPort, fingerprint: host.agentFingerprint,
                                                            role: .files, timeout: 6)
                 defer { client.close() }
                 if it.direction == .toPC { try await upload(it, client) } else { try await download(it, client) }
             } catch {
                 if it.status != .paused && it.status != .cancelled {
-                    it.status = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+                    if Self.retryable(error) && it.autoRetries < 6 { scheduleRetry(it, error) } else {
+                        it.status = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+                    }
                 }
             }
-            if it.cleanupAfter, it.status == .done || it.status == .cancelled, let u = it.localURL {
-                try? FileManager.default.removeItem(at: u.deletingLastPathComponent())
+            if it.status == .done { history.record(it) }
+            // A temporary export (fallback path) is deleted once the transfer is finished or given up.
+            if it.cleanupAfter, let u = it.localURL {
+                switch it.status {
+                case .done, .cancelled, .failed:
+                    try? FileManager.default.removeItem(at: u.deletingLastPathComponent())
+                    it.localURL = nil
+                    it.cleanupAfter = false
+                default: break
+                }
             }
         }
+    }
+
+    private func scheduleRetry(_ it: Item, _ error: Error) {
+        it.autoRetries += 1
+        let delay = [2.0, 4, 8, 15, 30, 60][min(it.autoRetries - 1, 5)]
+        it.retryAt = Date().addingTimeInterval(delay)
+        it.status = .queued
+        let why = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        it.note = "\(why) Retrying in \(Int(delay)) s (attempt \(it.autoRetries) of 6)…"
+        Log.warn("transfer \(it.name): \(why); retry \(it.autoRetries) in \(Int(delay)) s")
     }
 
     /// While a desktop stream is running, cap bulk throughput so input, audio and video stay smooth.
@@ -182,50 +343,122 @@ final class TransferManager {
         SessionModel.shared.state == .streaming ? (SessionModel.shared.route?.kind == .internet ? 2_000_000 : 25_000_000) : nil
     }
 
+    private enum Outcome: @unchecked Sendable { case done(sha: String, reply: [String: Any]), paused(Int64), cancelled }
+
     private func upload(_ it: Item, _ c: AgentClient) async throws {
-        guard let url = it.localURL else { return }
-        if it.securityScoped { _ = url.startAccessingSecurityScopedResource() }
-        defer { if it.securityScoped { url.stopAccessingSecurityScopedResource() } }
-        guard let sha = it.sha256 else { throw AgentError(code: "invalid", message: "File not prepared.") }
-        let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-        it.size = size
-        let accept = try await c.call("file.offer", ["tid": it.tid, "name": it.name, "size": size, "sha256": sha, "dest": it.dest])
-        var offset = (accept["offset"] as? NSNumber)?.int64Value ?? 0
-        it.transferred = offset
-        it.status = .sending
-        let fh = try FileHandle(forReadingFrom: url)
-        defer { try? fh.close() }
-        try fh.seek(toOffset: UInt64(offset))
-        let t0 = Date()
-        let startOffset = offset
-        while offset < size {
-            if cancelRequested.contains(it.id) {
-                _ = try? await c.call("file.cancel", ["tid": it.tid])
-                it.status = .cancelled
-                return
-            }
-            if pauseRequested.contains(it.id) {
-                it.status = .paused  // the partial file stays on the PC; resume continues at its offset
-                return
-            }
-            let chunk = try fh.read(upToCount: 1 << 20) ?? Data()
-            if chunk.isEmpty { throw AgentError(code: "io", message: "The file changed while sending.") }
-            try await c.send("file.chunk", ["tid": it.tid, "offset": offset], body: chunk)
-            offset += Int64(chunk.count)
-            it.transferred = offset
-            let el = Date().timeIntervalSince(t0)
-            if el > 0.25 { it.bytesPerSecond = Double(offset - startOffset) / el }
-            if let pace = paceBytesPerSecond {
-                let expected = Double(offset - startOffset) / pace
-                if expected > el { try? await Task.sleep(nanoseconds: UInt64((expected - el) * 1e9)) }
-            }
+        // Where the bytes come from.
+        if it.resource != nil, Self.resourceSize(it.resource!) == nil, it.localURL == nil, let r = it.resource {
+            it.status = .hashing
+            it.localURL = try await export(it, r)  // size unknown: fall back to a temporary copy
+            it.cleanupAfter = true
         }
-        it.status = .verifying
-        let done = try await c.call("file.end", ["tid": it.tid], timeout: 120)
-        it.verified = (done["sha256"] as? String) == sha
-        it.resultPath = done["path"] as? String
-        it.status = it.verified ? .done : .failed("Checksum mismatch")
-        if it.verified { Haptics.success() }
+        let size: Int64
+        let makeReader: @Sendable () throws -> ByteReader
+        if let url = it.localURL {
+            let scoped = it.securityScoped
+            size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            makeReader = { try FileByteReader(url: url, securityScoped: scoped) }
+        } else if let r = it.resource, let s = Self.resourceSize(r) {
+            size = s
+            let item = it
+            makeReader = {
+                PhotoResourceReader(resource: r) { p in Task { @MainActor in item.prepProgress = p < 1 ? p : nil } }
+            }
+        } else {
+            throw AgentError(code: "invalid", message: "Nothing to send.")
+        }
+        it.size = size
+
+        var offer: [String: Any] = ["tid": it.tid, "name": it.name, "size": size, "dest": it.dest]
+        if it.createdMs > 0 { offer["created"] = it.createdMs }
+        if it.modifiedMs > 0 { offer["modified"] = it.modifiedMs }
+        let accept = try await c.call("file.offer", offer)
+        let startOffset = (accept["offset"] as? NSNumber)?.int64Value ?? 0
+        it.transferred = startOffset
+        it.status = .sending
+        let tid = it.tid
+        let flags = it.flags
+        let pace = paceBytesPerSecond
+        let item = it
+
+        // Read, hash and send off the main thread; the reader blocks while waiting for Photos/iCloud.
+        let outcome: Outcome = try await Task.detached(priority: .userInitiated) { () async throws -> Outcome in
+            let reader = try makeReader()
+            defer { reader.close() }
+            var hasher = SHA256()
+            var buffer = Data()
+            var eof = false
+            func next(_ maxBytes: Int) throws -> Data? {
+                while buffer.count < maxBytes && !eof {
+                    if let d = try reader.read() { buffer.append(d) } else { eof = true }
+                }
+                if buffer.isEmpty { return nil }
+                let n = min(buffer.count, maxBytes)
+                let chunk = buffer.prefix(n)
+                buffer = buffer.count > n ? Data(buffer.dropFirst(n)) : Data()
+                return Data(chunk)
+            }
+            // Resume: the PC already has `startOffset` bytes. Read them again locally only to hash.
+            var pos: Int64 = 0
+            while pos < startOffset {
+                guard let d = try next(Int(min(Int64(1 << 20), startOffset - pos))) else { break }
+                hasher.update(data: d)
+                pos += Int64(d.count)
+            }
+            if pos != startOffset { throw AgentError(code: "invalid", message: "The file is shorter than expected.") }
+            let t0 = Date()
+            var lastUI = Date.distantPast
+            while true {
+                if flags.cancel {
+                    _ = try? await c.call("file.cancel", ["tid": tid])
+                    return .cancelled
+                }
+                if flags.pause { return .paused(pos) }  // the PC keeps the partial file for resume
+                guard let chunk = try next(1 << 20) else { break }
+                if pos + Int64(chunk.count) > size { throw AgentError(code: "invalid", message: "The file changed while sending.") }
+                hasher.update(data: chunk)
+                try await c.send("file.chunk", ["tid": tid, "offset": pos], body: chunk)
+                pos += Int64(chunk.count)
+                let el = Date().timeIntervalSince(t0)
+                if Date().timeIntervalSince(lastUI) > 0.2 || pos == size {
+                    lastUI = Date()
+                    let done = pos, bps = el > 0.25 ? Double(pos - startOffset) / el : 0
+                    await MainActor.run {
+                        item.transferred = done
+                        if bps > 0 { item.bytesPerSecond = bps }
+                    }
+                }
+                if let pace {
+                    let expected = Double(pos - startOffset) / pace
+                    if expected > el { try? await Task.sleep(nanoseconds: UInt64((expected - el) * 1e9)) }
+                }
+            }
+            if pos != size { throw AgentError(code: "invalid", message: "The file changed while sending.") }
+            let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            await MainActor.run { item.status = .verifying }
+            let reply = try await c.call("file.end", ["tid": tid, "sha256": sha], timeout: 300)
+            return .done(sha: sha, reply: reply)
+        }.value
+
+        switch outcome {
+        case .cancelled:
+            it.status = .cancelled
+        case .paused(let at):
+            it.transferred = at
+            it.status = .paused
+        case .done(let sha, let done):
+            it.sha256 = sha
+            it.transferred = size
+            // Verified twice on the PC: the network bytes, then the saved file read back from disk.
+            it.verified = (done["sha256"] as? String) == sha && (done["verifiedOnDisk"] as? Bool ?? false) &&
+                ((done["size"] as? NSNumber)?.int64Value ?? -1) == size
+            it.resultPath = done["path"] as? String
+            it.savedFolder = done["folder"] as? String
+            it.savedName = done["name"] as? String
+            it.prepProgress = nil
+            it.status = it.verified ? .done : .failed("Checksum mismatch")
+            if it.verified { Haptics.success() }
+        }
     }
 
     private func download(_ it: Item, _ c: AgentClient) async throws {
@@ -255,7 +488,7 @@ final class TransferManager {
         var got = have
         var eofSha = ""
         for try await (t, h, body) in stream {
-            if cancelRequested.contains(it.id) {
+            if it.flags.cancel {
                 c.close()
                 try? FileManager.default.removeItem(at: partURL)
                 it.status = .cancelled
@@ -288,6 +521,8 @@ final class TransferManager {
         }
         try FileManager.default.moveItem(at: partURL, to: dest)
         it.localURL = dest
+        it.sha256 = mine
+        it.savedName = dest.lastPathComponent
         it.verified = true
         it.status = .done
         Haptics.success()

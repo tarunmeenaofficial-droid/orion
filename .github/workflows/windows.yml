@@ -51,6 +51,20 @@ jobs:
           }
           if ($bad) { throw "$bad PowerShell parse error(s)" }
           Write-Host "PowerShell scripts parse OK ($($parts.Count) hotspot fragments)"
+      - name: Fetch signed Virtual Display Driver (privacy mode), pinned SHA-256
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip'
+          $want = 'e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a'
+          Invoke-WebRequest $url -OutFile vdd.zip
+          $got = (Get-FileHash vdd.zip -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $want) { throw "Virtual Display Driver hash mismatch: $got" }
+          Expand-Archive vdd.zip -DestinationPath vdd_x -Force
+          New-Item -ItemType Directory -Force windows\installer\vdd | Out-Null
+          Copy-Item vdd_x\VirtualDisplayDriver\MttVDD.inf, vdd_x\VirtualDisplayDriver\MttVDD.dll, vdd_x\VirtualDisplayDriver\mttvdd.cat windows\installer\vdd\
+          $sig = Get-AuthenticodeSignature windows\installer\vdd\mttvdd.cat
+          Write-Host "catalog signature: $($sig.Status) by $($sig.SignerCertificate.Subject)"
+          Get-ChildItem windows\installer\vdd | Format-Table Name, Length
       - name: Build installer (Inno Setup)
         shell: pwsh
         run: |

@@ -20,4 +20,7 @@ HotspotState hotspotSet(bool on);  // on: prefers 5 GHz, keeps the hotspot on wh
 bool hotspotAutoStart();           // persisted preference: start the hotspot whenever Orion starts
 void setHotspotAutoStart(bool on);
 
+// Runs a PowerShell script hidden and returns its output (empty on failure or timeout).
+std::string runPowerShellScript(const std::string& script, unsigned long timeoutMs);
+
 }  // namespace orion::win

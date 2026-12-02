@@ -19,6 +19,8 @@ public:
     bool saveSecret(const std::string& name, const std::string& data) override;
     std::optional<std::string> loadSecret(const std::string& name) override;
     std::optional<std::filesystem::path> folder(const std::string& key) override;
+    void setFileTimes(const std::filesystem::path& file, int64_t createdMs, int64_t modifiedMs) override;
+    bool reveal(const std::filesystem::path& target, bool select) override;
     std::vector<std::string> localAddresses() override;
     bool confirmPairing(const PairingPrompt& p) override { return consent_(p); }
     void pairingFinished(bool ok, const std::string& n) override {
@@ -29,10 +31,12 @@ public:
     json displaySet(const json& req) override;
     json displayConfirm() override { return display_->confirm(); }
     json privacyGet() override { return display_->privacyState(); }
-    json privacySet(bool active) override { return display_->privacySet(active); }
+    json privacySet(bool active, const std::string& method) override { return display_->privacySet(active, method); }
     void privacyRestore() override { display_->privacyRestore(); }
     json audioGet() override;
     json audioSet(const json& req) override;
+    std::string clipboardGet() override;
+    void clipboardSet(const std::string& text) override;
     json sunshineInfo() override { return sunshine_->info(); }
     json sunshineConfigure(const json& req) override;
     void sunshineApprovePairing(const std::string& deviceName, const std::string& pin) override {

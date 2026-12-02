@@ -43,6 +43,7 @@ final class VideoRenderer {
     private var worker: DecodeWorker?
     private var lastFrameNumber: Int32 = 0
     private var keyframeNeeded = false  // set by the decoder; the next submit() asks moonlight for an IDR
+    private var paused = false          // app in background or speaker mode: receive, don't decode
     private var stats = VideoStats()
     private var frameCount = 0
     private var windowStart = CACurrentMediaTime()
@@ -59,6 +60,21 @@ final class VideoRenderer {
     var measuredFps: Double { lock.lock(); defer { lock.unlock() }; return fps }
     var droppedFrames: Int { lock.lock(); defer { lock.unlock() }; return stats.queueDrops + stats.displayDrops }
     var snapshot: VideoStats { lock.lock(); defer { lock.unlock() }; return stats }
+    /// Stops decoding (the stream and its audio keep running): app in the background, where iOS
+    /// tears decoders down, or speaker mode with the screen dark. Resuming asks for a keyframe so
+    /// the picture is back within a frame or two instead of showing smeared leftovers.
+    func setPaused(_ p: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard p != paused else { return }
+        paused = p
+        if !p {
+            keyframeNeeded = true
+            worker?.resetSession()
+        }
+        Log.info("video: decoding \(p ? "paused" : "resumed")")
+    }
+
     /// Codec actually negotiated for the current stream ("" before the first stream).
     var codecName: String {
         lock.lock(); defer { lock.unlock() }
@@ -76,7 +92,7 @@ final class VideoRenderer {
         sps = nil; pps = nil; vps = nil
         firstFrameSent = false
         lastFrameNumber = 0
-        keyframeNeeded = false
+        keyframeNeeded = false  // `paused` carries over: SessionModel owns it (background / speaker mode)
         stats = VideoStats()
         frameCount = 0
         windowStart = CACurrentMediaTime()
@@ -133,6 +149,15 @@ final class VideoRenderer {
             if !makeFormat() { return Int32(DR_NEED_IDR) }
         }
         guard let format, let worker, !picture.isEmpty else { return Int32(DR_OK) }
+        if paused {
+            // Parameter sets above stay current; pictures are skipped. The stream still counts as
+            // "picture arriving" so a relaunch in speaker mode isn't mistaken for a dead stream.
+            if !firstFrameSent, let fire = onFirstFrame {
+                firstFrameSent = true
+                DispatchQueue.main.async { fire() }
+            }
+            return Int32(DR_OK)
+        }
         guard let sample = VideoRenderer.sampleBuffer(annexB: picture, format: format) else { return Int32(DR_NEED_IDR) }
         let isIDR = du.pointee.frameType == Int32(FRAME_TYPE_IDR)
         if isIDR { keyframeNeeded = false }
@@ -331,6 +356,7 @@ final class DecodeWorker {
     private var queue: [Frame] = []
     private var alive = true
     private var waitingForKeyframe = false
+    private var needsReset = false
     private var session: VTDecompressionSession?
     private let output: (CVImageBuffer, UInt64, Double) -> Void
     private let failed: (OSStatus) -> Void
@@ -362,6 +388,15 @@ final class DecodeWorker {
         return dropped
     }
 
+    /// Recreate the VideoToolbox session before the next frame (iOS invalidates it in the background).
+    func resetSession() {
+        cond.lock()
+        needsReset = true
+        waitingForKeyframe = true
+        queue.removeAll()
+        cond.unlock()
+    }
+
     func stop() {
         cond.lock()
         alive = false
@@ -379,11 +414,17 @@ final class DecodeWorker {
                 break
             }
             let f = queue.removeFirst()
+            let reset = needsReset
+            needsReset = false
             var skip = false
             if waitingForKeyframe {
                 if f.isIDR { waitingForKeyframe = false } else { skip = true }
             }
             cond.unlock()
+            if reset, let s = session {
+                VTDecompressionSessionInvalidate(s)
+                session = nil
+            }
             if !skip { autoreleasepool { decode(f) } }
         }
         if let s = session { VTDecompressionSessionInvalidate(s) }

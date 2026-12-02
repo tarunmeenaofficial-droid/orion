@@ -3,10 +3,11 @@
   Install:    configure.ps1 [-Tailscale]
   Uninstall:  configure.ps1 -Uninstall
   Network:    configure.ps1 -MakePrivate   (switch Public networks to Private, after asking the user)
+  Privacy:    configure.ps1 -Vdd           (install the virtual display used by privacy mode)
   Exit code 0 = OK. Anything else is reported by the installer; details go to
   %ProgramData%\Orion\setup.log.
 #>
-param([switch]$Tailscale, [switch]$Uninstall, [switch]$MakePrivate)
+param([switch]$Tailscale, [switch]$Uninstall, [switch]$MakePrivate, [switch]$Vdd)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $logDir = Join-Path $env:ProgramData 'Orion'
@@ -45,6 +46,12 @@ try {
         Log "uninstall: removing startup task and firewall rules"
         Unregister-ScheduledTask -TaskName 'OrionAgent' -Confirm:$false -ErrorAction SilentlyContinue
         Get-NetFirewallRule -DisplayName 'Orion *' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+        if (Test-Path (Join-Path $logDir 'vdd-installed-by-orion')) {
+            Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'Root\MttVDD' } |
+                ForEach-Object { & pnputil.exe /remove-device $_.InstanceId *>> $log }
+            Remove-Item (Join-Path $logDir 'vdd-installed-by-orion') -ErrorAction SilentlyContinue
+            Log "uninstall: virtual display removed"
+        }
         exit 0
     }
     if ($MakePrivate) {
@@ -109,6 +116,35 @@ try {
         # ASCII: Inno Setup reads this as plain text (a UTF-8 BOM would show up as junk).
         ($pub | ForEach-Object { $_.Name }) -join ', ' | Set-Content -Encoding Ascii $publicList
         Log "public network(s): $(($pub | ForEach-Object { $_.Name }) -join ', ')"
+    }
+
+    # --- Virtual display for privacy mode -------------------------------------------------------
+    # Windows needs some screen to keep drawing the desktop on while the laptop panel is off; this
+    # signed indirect-display driver provides one. Orion keeps it switched off outside privacy mode.
+    if ($Vdd) {
+        try {
+            $have = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue |
+                Where-Object { $_.HardwareID -contains 'Root\MttVDD' -or $_.FriendlyName -match 'Virtual Display Driver' }
+            $src = Join-Path $PSScriptRoot 'vdd'
+            $dst = 'C:\VirtualDisplayDriver'   # where the driver looks for vdd_settings.xml
+            if ($have) {
+                Log "virtual display: already installed ($($have[0].FriendlyName))"
+            } elseif (-not (Test-Path (Join-Path $src 'MttVDD.inf'))) {
+                Log "WARNING: virtual display files missing from this installer; privacy mode unavailable"
+            } else {
+                New-Item -ItemType Directory -Force $dst | Out-Null
+                Copy-Item (Join-Path $src '*') $dst -Force
+                $p = Start-Process -FilePath $agentExe -ArgumentList '--install-vdd', "`"$dst`"" -Wait -PassThru
+                if ($p.ExitCode -eq 0) {
+                    Set-Content -Path (Join-Path $logDir 'vdd-installed-by-orion') -Value (Get-Date -Format o)
+                    Log "virtual display: installed"
+                } else {
+                    Log "WARNING: virtual display driver not installed (code $($p.ExitCode)); privacy mode unavailable. See agent.log."
+                }
+            }
+        } catch {
+            Log "WARNING: virtual display: $($_.Exception.Message)"
+        }
     }
 
     # --- Start in the background at sign-in, restart if it ever crashes ----------------------

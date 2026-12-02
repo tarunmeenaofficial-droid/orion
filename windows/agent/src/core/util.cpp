@@ -1,4 +1,5 @@
 #include "util.hpp"
+#include "paths.hpp"
 
 #include <cstdarg>
 #include <ctime>
@@ -64,10 +65,34 @@ bool constantTimeEquals(std::string_view a, std::string_view b) {
 static std::mutex g_logMutex;
 static FILE* g_logFile = nullptr;
 
+static std::filesystem::path g_logPath;
+
+// Caller holds g_logMutex. Keeps the log bounded: past 5 MB the current file becomes agent.old.log
+// (the previous old one is dropped), so it never grows without limit (the iPhone forwards its log
+// lines too). Checked at start and every 1000 lines.
+static void openLogLocked() {
+    if (g_logFile && g_logFile != stderr) fclose(g_logFile);
+    g_logFile = nullptr;
+    if (g_logPath.empty()) return;
+    std::error_code ec;
+    auto size = std::filesystem::file_size(g_logPath, ec);
+    if (!ec && size > (5u << 20)) {
+        std::filesystem::path old = g_logPath;
+        old.replace_extension(".old.log");
+        std::filesystem::remove(old, ec);
+        std::filesystem::rename(g_logPath, old, ec);
+    }
+#if defined(_WIN32)
+    g_logFile = _wfopen(g_logPath.c_str(), L"a");
+#else
+    g_logFile = fopen(g_logPath.c_str(), "a");
+#endif
+}
+
 void logSetFile(const std::string& path) {
     std::lock_guard<std::mutex> lk(g_logMutex);
-    if (g_logFile && g_logFile != stderr) fclose(g_logFile);
-    g_logFile = fopen(path.c_str(), "a");
+    g_logPath = paths::fromUtf8(path);
+    openLogLocked();
 }
 
 void logWrite(LogLevel lvl, const char* fmt, ...) {
@@ -93,6 +118,8 @@ void logWrite(LogLevel lvl, const char* fmt, ...) {
     FILE* f = g_logFile ? g_logFile : stderr;
     fprintf(f, "%s [%s] %s\n", ts, names[(int)lvl], msg);
     fflush(f);
+    static unsigned lines = 0;
+    if (++lines % 1000 == 0 && g_logFile && g_logFile != stderr && ftell(g_logFile) > (long)(5u << 20)) openLogLocked();
 }
 
 }  // namespace orion

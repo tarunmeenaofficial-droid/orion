@@ -208,4 +208,11 @@ void setHotspotAutoStart(bool on) {
     else std::filesystem::remove(p, ec);
 }
 
+std::string runPowerShellScript(const std::string& script, unsigned long timeoutMs) {
+    std::wstring w = widen(script);
+    std::string utf16(reinterpret_cast<const char*>(w.data()), w.size() * sizeof(wchar_t));
+    return runCapture(L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + widen(base64(utf16)),
+                      timeoutMs);
+}
+
 }  // namespace orion::win

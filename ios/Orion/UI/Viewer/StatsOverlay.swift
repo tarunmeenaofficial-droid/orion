@@ -13,6 +13,7 @@ struct StatsOverlay: View {
             row("Bitrate", String(format: "%.1f Mbps", s.mbps), s.targetMbps > 0 ? String(format: "/ %.0f", s.targetMbps) : nil, color: .white)
             row("Loss", String(format: "%.1f%%", s.lossPct), s.lostFrames > 0 ? "\(s.lostFrames) lost" : nil,
                 color: s.lossPct >= 2 || s.lostFrames > 0 ? .orange : .white)
+            if s.audioMs > 0 { row("Audio", "\(s.audioMs) ms", "buffer", color: s.audioMs <= 60 ? .white : .orange) }
             row("Link", s.band.isEmpty ? "–" : s.band, nil, color: .white)
             if !s.quality.isEmpty {
                 row("Stream", s.quality, s.lowered ? "lowered" : nil, color: s.lowered ? .orange : .white)

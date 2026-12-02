@@ -14,10 +14,112 @@ struct ViewerScreen: View {
                 PortraitControls()
             }
         }
+        .overlay {
+            if session.speakerMode { SpeakerModeOverlay().transition(.opacity) }
+        }
+        .animation(.easeInOut(duration: 0.25), value: session.speakerMode)
         .sheet(item: $s.sheet) { kind in
             SheetRouter(kind: kind).presentationDetents(kind == .settings || kind == .transfer ? [.large] : [.medium, .large])
         }
         .onDisappear { InputSender.shared.releaseAll() }
+    }
+}
+
+/// Audio-only (speaker) mode: a black screen (OLED pixels off, brightness 0) with a dim speaker and
+/// the audio controls. Touches stay here, so nothing reaches the PC by accident. iOS doesn't let
+/// apps switch the screen off, so: black + brightness 0, and auto-lock is allowed (or press the side
+/// button) while the sound keeps playing.
+struct SpeakerModeOverlay: View {
+    @Environment(SessionModel.self) private var session
+    @State private var volume = 0.0
+    @State private var editing = false
+
+    private var dim: Color { .white.opacity(0.45) }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 16) {
+                Image(systemName: "hifispeaker.fill")
+                    .font(.system(size: 50))
+                    .foregroundStyle(.white.opacity(0.22))
+                    .symbolEffect(.variableColor.iterative, options: .repeating)
+                Text("Audio only").font(.headline).foregroundStyle(dim)
+                HStack(spacing: 6) {
+                    Circle().fill(statusColor).frame(width: 7, height: 7)
+                    Text(statusText).font(.caption).foregroundStyle(.white.opacity(0.35))
+                }
+                VStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        Button { Task { await session.setAudio(muted: !session.audio.muted); NowPlaying.shared.show(host: session.host?.name ?? "PC", muted: session.audio.muted) } } label: {
+                            Image(systemName: session.audio.muted ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 28)
+                        }
+                        .accessibilityLabel(session.audio.muted ? "Unmute PC" : "Mute PC")
+                        Slider(value: $volume, in: 0...1, onEditingChanged: { e in
+                            editing = e
+                            if !e { Task { await session.setAudio(volume: volume) } }
+                        })
+                        .tint(.white.opacity(0.4))
+                        .accessibilityLabel("PC volume")
+                        Text("\(Int(volume * 100))%").monospacedDigit().frame(width: 40, alignment: .trailing)
+                    }
+                    Picker("Sound on", selection: Binding(get: { AppSettings.shared.audioOutput == .both ? AudioOutput.both : .iphone },
+                                                          set: { o in Task { await session.applyAudioOutput(o) } })) {
+                        Text("iPhone only").tag(AudioOutput.iphone)
+                        Text("iPhone + laptop").tag(AudioOutput.both)
+                    }
+                    .pickerStyle(.segmented)
+                    Text("iPhone volume: use its side buttons.").font(.caption2).foregroundStyle(.white.opacity(0.3))
+                }
+                .font(.footnote)
+                .foregroundStyle(dim)
+                .frame(maxWidth: 340)
+                .padding(14)
+                .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Text("Lock the iPhone any time; the sound keeps playing. Play/pause on the lock screen mutes the PC.")
+                    .font(.caption2).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.28)).frame(maxWidth: 320)
+                Button {
+                    Task { await session.setSpeakerMode(false) }
+                } label: {
+                    Label("Show screen", systemImage: "display")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 18).padding(.vertical, 10)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .background(.white.opacity(0.08), in: Capsule())
+                }
+                .accessibilityHint("Turns the screen back on and shows the PC desktop")
+            }
+            .padding()
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {}  // swallow touches: nothing reaches the PC desktop underneath
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .task {
+            await session.refreshAudio()
+            volume = session.audio.volume
+        }
+        .onChange(of: session.audio.volume) { _, v in if !editing { volume = v } }
+    }
+
+    private var statusColor: Color {
+        switch session.state {
+        case .streaming: return Theme.green
+        case .negotiating: return .yellow
+        default: return .orange
+        }
+    }
+
+    private var statusText: String {
+        let pc = session.host?.name ?? "PC"
+        switch session.state {
+        case .streaming:
+            if let p = session.linkStats.rttMs { return "Connected to \(pc) · ping \(p) ms" }
+            return "Connected to \(pc)"
+        case .negotiating: return "Starting audio…"
+        case .reconnecting: return "Reconnecting to \(pc)…"
+        default: return "Not connected"
+        }
     }
 }
 

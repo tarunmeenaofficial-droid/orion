@@ -7,37 +7,82 @@ import UniformTypeIdentifiers
 
 struct TransferView: View {
     @Environment(SessionModel.self) private var session
+    @State private var videoItems: [PhotosPickerItem] = []
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showFiles = false
     @State private var showBrowser = false
+    @State private var deleting = false
+    @State private var message: String?
 
     private var transfers: TransferManager { session.transfers }
 
     var body: some View {
         List {
             Section {
-                PhotosPicker(selection: $photoItems, matching: .any(of: [.images, .videos, .livePhotos]),
-                             preferredItemEncoding: .current, photoLibrary: .shared()) {
-                    Label("Send photos & videos to PC", systemImage: "photo.on.rectangle")
+                PhotosPicker(selection: $videoItems, matching: .videos, preferredItemEncoding: .current, photoLibrary: .shared()) {
+                    SendRow(title: "Send videos", folder: "iPhone Videos", icon: "video.fill")
                 }
-                Button { showFiles = true } label: { Label("Send files to PC", systemImage: "square.and.arrow.up") }
+                PhotosPicker(selection: $photoItems, matching: .images, preferredItemEncoding: .current, photoLibrary: .shared()) {
+                    SendRow(title: "Send photos", folder: "iPhone Images", icon: "photo.fill")
+                }
+                Button { showFiles = true } label: { SendRow(title: "Send files", folder: "iPhone Files", icon: "doc.fill") }
+                Menu {
+                    ForEach([TransferManager.Category.videos, .images, .files], id: \.rawValue) { c in
+                        Button(c.folderName) { reveal(dest: c.rawValue, name: nil) }
+                    }
+                } label: {
+                    Label("Open a folder on the PC", systemImage: "folder")
+                }
+            } header: { Text("iPhone → PC") } footer: {
+                Text("Each arrives as the untouched original: same bytes, quality, metadata and file name as on this iPhone.")
+            }
+            Section {
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 10) {
+                        InfoLine(icon: "equal.square", text: "Exact bytes: HEIC / JPEG / ProRAW photos and HEVC / ProRes / Dolby Vision videos are copied as stored. No re-compression, no resizing, no conversion to JPEG or H.264.")
+                        InfoLine(icon: "tag", text: "All metadata travels with it: camera, lens, settings, HDR, location (GPS) and the original name like IMG_1234.HEIC.")
+                        InfoLine(icon: "calendar", text: "Dates kept: on the PC, \"Date created\" and \"Date modified\" are when the photo or video was taken, so folders sort correctly.")
+                        InfoLine(icon: "livephoto", text: "Live Photos send the picture and its short video. Edited photos send the original and the edited copy, marked \"(edited)\".")
+                        InfoLine(icon: "icloud.and.arrow.down", text: "With iCloud \"Optimize Storage\", the full original is downloaded from iCloud first; that needs internet and takes longer.")
+                        InfoLine(icon: "checkmark.shield", text: "Checked twice: a SHA-256 fingerprint of the iPhone file must match what the PC received and the file read back from the PC's disk. Only then does it show ✓.")
+                        InfoLine(icon: "lock", text: "Goes straight to your PC over the encrypted Orion connection; nothing passes through a cloud.")
+                        InfoLine(icon: "play.rectangle", text: "On Windows, HEIC photos and HEVC videos open in the Photos app with Microsoft's HEIF/HEVC extensions, or in VLC (free).")
+                    }
+                    .font(.footnote)
+                    .padding(.vertical, 4)
+                } label: { Label("What \"original\" means", systemImage: "info.circle") }
+            }
+            Section {
                 Button { showBrowser = true } label: { Label("Receive from PC", systemImage: "square.and.arrow.down") }
-                Picker("Save on PC to", selection: Binding(get: { transfers.destination }, set: { transfers.destination = $0 })) {
-                    Text("Downloads").tag("downloads")
-                    Text("Documents").tag("documents")
-                    Text("Pictures").tag("pictures")
-                    Text("Videos").tag("videos")
-                    Text("Desktop").tag("desktop")
+                NavigationLink {
+                    TransferHistoryView(history: transfers.history) { dest, name in reveal(dest: dest, name: name) }
+                } label: {
+                    Label("Transfer history (\(transfers.history.entries.count))", systemImage: "clock.arrow.circlepath")
                 }
-            } footer: {
-                Text("Originals are sent byte for byte (HEIC, ProRAW, ProRes, Live Photo video) and verified with SHA-256. Keep Orion open for large files.")
+            } header: { Text("PC → iPhone") }
+            let verified = transfers.verifiedAssetIds.count
+            if verified > 0 {
+                Section {
+                    Button(role: .destructive) { deleteVerified() } label: {
+                        HStack {
+                            Label("Delete \(verified) sent item\(verified == 1 ? "" : "s") from iPhone", systemImage: "trash")
+                            Spacer()
+                            if deleting { ProgressView() }
+                        }
+                    }
+                    .disabled(deleting)
+                } header: { Text("Free up iPhone space") } footer: {
+                    Text("Only photos and videos whose originals reached the PC and verified are included. iOS asks you to confirm, and Photos keeps them in Recently Deleted for 30 days.")
+                }
             }
             if !transfers.items.isEmpty {
                 Section {
-                    ForEach(transfers.items) { TransferRow(item: $0, manager: transfers) }
+                    ForEach(transfers.items) { item in
+                        TransferRow(item: item, manager: transfers) { done in reveal(dest: done.dest, name: done.savedName) }
+                    }
                 } header: {
                     HStack {
-                        Text("Transfers")
+                        Text("Transfers · \(transfers.doneCount) done · \(transfers.pendingCount) pending")
                         Spacer()
                         Button("Clear finished") { transfers.clearFinished() }.font(.caption)
                     }
@@ -45,30 +90,102 @@ struct TransferView: View {
             }
         }
         .navigationTitle("File transfer")
-        .onChange(of: photoItems) { _, items in
-            let ids = items.compactMap(\.itemIdentifier)
-            photoItems = []
-            guard !ids.isEmpty else { return }
-            Task {
-                // Original-resource export needs library read access (asked only when used).
-                let st = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-                if st == .authorized || st == .limited { transfers.enqueueAssets(ids) }
-            }
-        }
+        .onChange(of: videoItems) { _, items in queue(items) { videoItems = [] } }
+        .onChange(of: photoItems) { _, items in queue(items) { photoItems = [] } }
         .sheet(isPresented: $showFiles) {
             DocumentPicker { urls in transfers.enqueueFiles(urls, scoped: true) }
         }
         .sheet(isPresented: $showBrowser) { RemoteBrowser(dir: "downloads", path: "") }
+        .alert("File transfer", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(message ?? "") }
+    }
+
+    private func queue(_ items: [PhotosPickerItem], reset: () -> Void) {
+        let ids = items.compactMap(\.itemIdentifier)
+        guard !items.isEmpty else { return }
+        reset()
+        guard !ids.isEmpty else {
+            message = "Couldn't read the selection. Allow Orion to access Photos in iPhone Settings › Orion › Photos."
+            return
+        }
+        Task {
+            // Reading originals needs library access (asked the first time it's used).
+            let st = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            if st == .authorized || st == .limited {
+                transfers.enqueueAssets(ids)
+            } else {
+                message = "Orion needs access to Photos to send originals. iPhone Settings › Orion › Photos › Full Access."
+            }
+        }
+    }
+
+    private func reveal(dest: String, name: String?) {
+        Task {
+            do { try await transfers.revealOnPC(dest: dest, name: name) } catch {
+                message = "Couldn't open it on the PC: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func deleteVerified() {
+        deleting = true
+        Task {
+            do {
+                let n = try await transfers.deleteVerifiedFromPhotos()
+                message = "\(n) item\(n == 1 ? "" : "s") moved to Recently Deleted in Photos (kept 30 days)."
+            } catch {
+                // Declining iOS's confirmation lands here too: nothing was deleted.
+                message = "Nothing was deleted. \(error.localizedDescription)"
+            }
+            deleting = false
+        }
+    }
+}
+
+private struct SendRow: View {
+    let title: String
+    let folder: String
+    let icon: String
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon).font(.title3).frame(width: 30).foregroundStyle(Theme.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).foregroundStyle(Theme.text)
+                Text("PC: Downloads › \(folder)").font(.caption).foregroundStyle(Theme.muted)
+            }
+        }
+        .frame(minHeight: 44)
+    }
+}
+
+private struct InfoLine: View {
+    let icon: String
+    let text: String
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon).frame(width: 20).foregroundStyle(Theme.accent)
+            Text(text).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
 struct TransferRow: View {
     @Bindable var item: TransferManager.Item
     let manager: TransferManager
+    var onReveal: ((TransferManager.Item) -> Void)?
     @State private var saved = false
-    init(item: TransferManager.Item, manager: TransferManager) {
+    init(item: TransferManager.Item, manager: TransferManager, onReveal: ((TransferManager.Item) -> Void)? = nil) {
         self.item = item
         self.manager = manager
+        self.onReveal = onReveal
+    }
+
+    static func duration(_ t: TimeInterval) -> String {
+        let s = Int(t.rounded())
+        if s < 60 { return "\(s) s" }
+        if s < 3600 { return "\(s / 60) min \(s % 60) s" }
+        return "\(s / 3600) h \(s % 3600 / 60) min"
     }
 
     var body: some View {
@@ -77,6 +194,9 @@ struct TransferRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.name).lineLimit(1).foregroundStyle(Theme.text)
                 Text(subtitle).font(.caption).foregroundStyle(Theme.muted).monospacedDigit()
+                if let note = item.note, item.status == .queued {
+                    Text(note).font(.caption2).foregroundStyle(.orange)
+                }
                 if [.sending, .receiving, .verifying, .paused].contains(item.status) {
                     ProgressView(value: item.progress).tint(Theme.accent)
                 }
@@ -101,15 +221,21 @@ struct TransferRow: View {
         let size = f.string(fromByteCount: item.size)
         let dir = item.direction == .toPC ? "iPhone → PC" : "PC → iPhone"
         switch item.status {
-        case .queued: return "\(dir) · \(size) · queued"
-        case .hashing: return "\(dir) · preparing original…"
+        case .queued: return "\(dir) · \(size) · \(item.retryAt == nil ? "queued" : "waiting to retry")"
+        case .hashing:
+            if let p = item.prepProgress { return "Getting original from iCloud… \(Int(p * 100))%" }
+            return "\(dir) · preparing original…"
         case .sending, .receiving:
-            let speed = f.string(fromByteCount: Int64(item.bytesPerSecond)) + "/s"
-            let eta = item.eta.map { " · \(Int($0))s left" } ?? ""
-            return "\(f.string(fromByteCount: item.transferred)) of \(size) · \(speed)\(eta)"
+            if let p = item.prepProgress { return "Getting original from iCloud… \(Int(p * 100))%" }
+            let pct = Int((item.progress * 100).rounded(.down))
+            let speed = item.bytesPerSecond > 0 ? " · " + f.string(fromByteCount: Int64(item.bytesPerSecond)) + "/s" : ""
+            let eta = item.eta.map { " · \(TransferRow.duration($0)) left" } ?? ""
+            return "\(pct)% · \(f.string(fromByteCount: item.transferred)) of \(size)\(speed)\(eta)"
         case .paused: return "Paused · \(f.string(fromByteCount: item.transferred)) of \(size)"
-        case .verifying: return "Verifying SHA-256…"
-        case .done: return "\(size) · checksum verified"
+        case .verifying: return "Verifying on the PC (SHA-256, then re-read from disk)…"
+        case .done:
+            let place = item.savedFolder.map { " · Downloads › \($0)" } ?? ""
+            return "\(size)\(place) · verified\(item.deletedFromPhone ? " · removed from iPhone" : "")"
         case .failed(let m): return m
         case .cancelled: return "Cancelled"
         }
@@ -123,7 +249,7 @@ struct TransferRow: View {
         case .receiving, .queued:
             Button { manager.cancel(item) } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless).accessibilityLabel("Cancel")
         case .paused, .failed:
-            if item.direction == .toPC, item.localURL != nil {
+            if item.direction == .toPC, item.localURL != nil || item.resource != nil {
                 Button { manager.resume(item) } label: { Image(systemName: "arrow.clockwise.circle") }.buttonStyle(.borderless)
                     .accessibilityLabel("Resume")
             }
@@ -131,8 +257,14 @@ struct TransferRow: View {
             if item.direction == .toPhone, ["mov", "mp4", "heic", "jpg", "jpeg", "png", "dng"].contains((item.name as NSString).pathExtension.lowercased()) {
                 Button(saved ? "Saved" : "Save to Photos") { Task { saved = await manager.saveToPhotos(item) } }
                     .font(.caption).buttonStyle(.bordered).disabled(saved)
+            } else if item.direction == .toPC, let onReveal {
+                Button { onReveal(item) } label: {
+                    Label("Show on PC", systemImage: "checkmark.seal.fill").labelStyle(.iconOnly).foregroundStyle(Theme.green)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Verified. Show on PC")
             } else {
-                Image(systemName: "checkmark.circle").foregroundStyle(Theme.green).accessibilityLabel("Verified")
+                Image(systemName: "checkmark.seal.fill").foregroundStyle(Theme.green).accessibilityLabel("Verified")
             }
         default:
             EmptyView()
@@ -370,5 +502,45 @@ struct SettingsView: View {
         h.tailscaleName = v.isEmpty ? nil : v
         HostStore.save(h)
         session.host = h
+    }
+}
+
+
+/// Every finished transfer (kept across launches), with where it was saved and its SHA-256.
+struct TransferHistoryView: View {
+    let history: TransferHistory
+    var onReveal: (String, String) -> Void
+
+    var body: some View {
+        List {
+            if history.entries.isEmpty {
+                Text("Nothing transferred yet.").foregroundStyle(Theme.muted)
+            }
+            ForEach(history.entries) { e in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Image(systemName: e.toPC ? "arrow.up.right" : "arrow.down.left").foregroundStyle(Theme.accent)
+                        Text(e.savedName).lineLimit(1).foregroundStyle(Theme.text)
+                        Spacer()
+                        Image(systemName: "checkmark.seal.fill").foregroundStyle(Theme.green).accessibilityLabel("Verified")
+                    }
+                    Text("\(ByteCountFormatter.string(fromByteCount: e.size, countStyle: .file)) · \(e.toPC ? "PC: Downloads › " + e.folder : "iPhone: Files › Orion › Received") · \(e.date.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption).foregroundStyle(Theme.muted)
+                    if !e.sha256.isEmpty {
+                        Text("SHA-256 \(e.sha256.prefix(16))…").font(.caption2.monospaced()).foregroundStyle(Theme.muted)
+                    }
+                }
+                .swipeActions {
+                    if e.toPC { Button("Show on PC") { onReveal(e.dest, e.savedName) }.tint(Theme.accent) }
+                }
+                .listRowBackground(Theme.surface)
+            }
+        }
+        .navigationTitle("Transfer history")
+        .toolbar {
+            if !history.entries.isEmpty {
+                ToolbarItem(placement: .destructiveAction) { Button("Clear") { history.clear() } }
+            }
+        }
     }
 }

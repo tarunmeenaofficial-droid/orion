@@ -14,6 +14,7 @@ public:
     bool saveSecret(const std::string& name, const std::string& data) override;
     std::optional<std::string> loadSecret(const std::string& name) override;
     std::optional<std::filesystem::path> folder(const std::string& key) override;
+    void setFileTimes(const std::filesystem::path& file, int64_t createdMs, int64_t modifiedMs) override;
     std::vector<std::string> localAddresses() override;
     bool confirmPairing(const PairingPrompt& p) override;
     json power(const std::string& action) override;
@@ -21,7 +22,7 @@ public:
     json displaySet(const json&) override;
     json displayConfirm() override;
     json privacyGet() override;
-    json privacySet(bool) override;
+    json privacySet(bool, const std::string&) override;
     void privacyRestore() override {}
     json audioGet() override;
     json audioSet(const json&) override;

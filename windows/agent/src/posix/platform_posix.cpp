@@ -4,6 +4,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <fstream>
@@ -44,6 +45,14 @@ std::optional<std::string> PosixPlatform::loadSecret(const std::string& name) {
     std::stringstream ss;
     ss << f.rdbuf();
     return ss.str();
+}
+
+void PosixPlatform::setFileTimes(const std::filesystem::path& file, int64_t, int64_t modifiedMs) {
+    if (modifiedMs <= 0) return;  // POSIX has no settable creation time
+    struct timespec ts[2];
+    ts[0].tv_sec = ts[1].tv_sec = (time_t)(modifiedMs / 1000);
+    ts[0].tv_nsec = ts[1].tv_nsec = (long)(modifiedMs % 1000) * 1000000L;
+    utimensat(AT_FDCWD, file.c_str(), ts, 0);
 }
 
 std::optional<std::filesystem::path> PosixPlatform::folder(const std::string& key) {
@@ -93,7 +102,7 @@ json PosixPlatform::displayConfirm() { return json::object(); }
 json PosixPlatform::privacyGet() {
     return json{{"t", "privacy.state"}, {"supported", false}, {"active", false}, {"reason", "requires Windows"}};
 }
-json PosixPlatform::privacySet(bool) { throw ApiError("unsupported", "privacy mode requires Windows"); }
+json PosixPlatform::privacySet(bool, const std::string&) { throw ApiError("unsupported", "privacy mode requires Windows"); }
 json PosixPlatform::audioGet() { return json{{"t", "audio.state"}, {"supported", false}}; }
 json PosixPlatform::audioSet(const json&) { throw ApiError("unsupported", "audio control requires Windows"); }
 json PosixPlatform::sunshineInfo() { return json{{"running", false}, {"httpsPort", 47984}}; }

@@ -55,6 +55,7 @@ host going offline.
 
 ## Display  (permission `display`)
 * `display.get{}` → `display.state{mode:"internal"|"clone"|"extend"|"external"|"unknown", displays:[{id, name, internal, active, primary, x, y, width, height, refreshHz, modes:[{w,h,hz}]}]}`
+* `display.set{primaryId}` makes a display primary (Sunshine streams the primary display); `display.set{restore:true}` returns to the layout before Orion's first change (`display.state.canRestore`).
 * `display.set{mode}` → `ok{pending:true, rollbackInMs:15000}`; then client must send
   `display.confirm{}` within 15 s or the agent rolls back automatically.
 * `display.mode{displayId, width, height, refreshHz}` → same two-phase commit.
@@ -62,12 +63,19 @@ host going offline.
 
 ## Privacy  (permission `display`)
 `privacy.get{}` → `privacy.state{supported, reason, active}`;
-`privacy.set{active}` → `privacy.state`. Restored automatically on session loss/agent exit.
+`privacy.set{active, method:"auto"|"off"|"black"}` → `privacy.state{active, method, methods:{off,black}, note?}`. "off" switches the laptop panel off (virtual display carries the desktop); "black" covers the panel with a capture-excluded black window (WDA_EXCLUDEFROMCAPTURE) at brightness 0. Restored automatically on session loss/agent exit/hotkey.
 
 ## Audio
 `audio.get{}` → `audio.state{device, volume (0-1), muted}`;
 `audio.set{volume?, muted?}` → `audio.state`. Routing (iPhone / laptop / both) is negotiated with
 Sunshine at stream launch (`localAudioPlayMode`) plus local mute on the phone.
+
+`file.reveal{dir, path}` opens Explorer on the PC at that folder, with the file selected.
+
+## Clipboard (permission `input`; text only, UTF-8, ≤ 1 MiB)
+`clipboard.set{}` + body = UTF-8 text → `ok` (invalid UTF-8 → `invalid`, > 1 MiB → `too_large`).
+`clipboard.get{}` → `ok{bytes}` + body = the PC clipboard's text (CF_UNICODETEXT). Text travels in the body because
+headers are limited to 64 KiB. Advertised as `clipboard` in `hello.ok.caps`.
 
 ## Network status (any trusted device)
 `net.status` → `{wifi:{connected,ssid,band,channel,signal,rxMbps,txMbps,phy}, hotspot:{on,band,clients,source,offlineReady},
@@ -76,12 +84,12 @@ Public-network warning.
 
 ## Files  (permission `files`; use a dedicated connection)
 Upload (iPhone → PC):
-1. `file.offer{tid, name, size, sha256, mtime?, dest:"downloads"|"pictures"|"videos"|"documents"}`
+1. `file.offer{tid, name, size, sha256?, created?, modified?, dest:"iphone-videos"|"iphone-images"|"iphone-files"|"downloads"|"pictures"|"videos"|"documents"|"desktop"}` (iphone-* = sub-folders of Downloads, created on demand; created/modified in ms since 1970)
    → `file.accept{tid, offset}` (offset > 0 when resuming an existing `.orionpart` with same tid/size/hash)
    or `error{no_space|invalid|permission}`.
 2. `file.chunk{tid, offset}` + body (≤ 1 MiB) → no response (flow control by TCP); server
    validates `offset == expected`.
-3. `file.end{tid}` → `file.done{tid, path, sha256}` after the server's own SHA-256 matches,
+3. `file.end{tid, sha256?}` → `file.done{tid, path, name, folder, sha256, size, verifiedOnDisk:true}`: the checksum may come with the offer or here (single-pass streaming). Done only after the received bytes hash to it **and** the saved file, re-read from disk, does too; original dates applied.
    else `error{checksum}` (temp file deleted).
 4. `file.cancel{tid}` deletes partial data; `file.pause` = client stops sending; resume = new `file.offer`.
 

@@ -80,11 +80,30 @@ struct KeyChip: View {
 }
 
 struct ShortcutsView: View {
+    @Environment(SessionModel.self) private var session
     @State private var custom = ShortcutStore.custom
     @State private var adding = false
+    @State private var clipStatus: String?
+    @State private var clipBusy = false
 
     var body: some View {
         List {
+            Section {
+                clipButton("Paste iPhone text on PC", icon: "doc.on.clipboard") {
+                    let n = try await session.sendClipboardToPC(paste: true)
+                    return "\(n) characters pasted on the PC"
+                }
+                clipButton("Copy iPhone clipboard to PC", icon: "arrow.up.doc.on.clipboard") {
+                    let n = try await session.sendClipboardToPC(paste: false)
+                    return "\(n) characters copied to the PC"
+                }
+                clipButton("Copy PC clipboard to iPhone", icon: "arrow.down.doc.on.clipboard") {
+                    let n = try await session.copyClipboardFromPC()
+                    return "\(n) characters copied to the iPhone"
+                }
+            } header: { Text("Clipboard") } footer: {
+                Text(clipStatus ?? "Text only, up to 1 MB. To copy on the PC first, use Copy (Ctrl+C) below.")
+            }
             Section("Windows shortcuts") {
                 ForEach(ShortcutStore.builtIn) { row($0) }
             }
@@ -100,6 +119,26 @@ struct ShortcutsView: View {
         }
         .navigationTitle("Shortcuts")
         .sheet(isPresented: $adding) { AddShortcutView { s in custom.append(s); ShortcutStore.custom = custom } }
+    }
+
+    private func clipButton(_ title: String, icon: String, _ action: @escaping () async throws -> String) -> some View {
+        Button {
+            clipBusy = true
+            Task {
+                do {
+                    let done = try await action()
+                    clipStatus = "✓ " + done
+                    Haptics.success()
+                } catch {
+                    clipStatus = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                }
+                clipBusy = false
+            }
+        } label: {
+            Label(title, systemImage: icon).foregroundStyle(Theme.text)
+        }
+        .disabled(clipBusy || session.agent == nil)
+        .listRowBackground(Theme.surface)
     }
 
     private func row(_ s: Shortcut) -> some View {
@@ -253,6 +292,7 @@ struct PrivacyView: View {
     @Environment(SessionModel.self) private var session
     @State private var busy = false
     @State private var error: String?
+    @AppStorage("privacyMethod") private var method = "auto"
 
     var body: some View {
         List {
@@ -261,17 +301,29 @@ struct PrivacyView: View {
                     Label("Privacy mode", systemImage: "eye.slash")
                 }
                 .disabled(busy || !session.privacy.supported)
+                Picker("Laptop screen", selection: Binding(get: { method }, set: { m in
+                    method = m
+                    if session.privacy.active { toggle(true) }  // switch method right away
+                })) {
+                    Text("Automatic").tag("auto")
+                    if session.privacy.canTurnOff { Text("Turn off").tag("off") }
+                    if session.privacy.canBlack { Text("Black screen").tag("black") }
+                }
+                .disabled(busy)
             } footer: {
-                Text("Turns the laptop's own screen off while your remote session stays live and the PC stays awake. It switches back automatically if this iPhone disconnects, or press Ctrl+Alt+Shift+F12 on the PC.")
+                Text("The laptop shows nothing while your iPhone keeps the live desktop, mouse, keyboard and sound. \"Turn off\" switches the laptop panel off (uses Orion's virtual display); \"Black screen\" keeps the panel on but black at lowest brightness and is invisible to the stream, with no display switching. Automatic picks Turn off when available. Restores itself if this iPhone disconnects for 20 s, if Orion closes, or with Ctrl+Alt+Shift+F12 on the PC.")
             }
             Section {
-                LabeledContent("Laptop display", value: session.privacy.active ? "Off" : "On")
+                LabeledContent("Laptop display", value: session.privacy.active ? (session.privacy.method == "black" ? "Black (hidden)" : "Off") : "On")
                 LabeledContent("Remote stream") {
                     HStack(spacing: 6) {
                         Circle().fill(session.state == .streaming ? Theme.green : Theme.muted).frame(width: 8, height: 8)
                         Text(session.state == .streaming ? "Active" : "Not streaming")
                     }
                 }
+            }
+            if let n = session.privacy.note {
+                Section { Label(n, systemImage: "info.circle").font(.footnote).foregroundStyle(Theme.muted) }
             }
             if !session.privacy.supported, let r = session.privacy.reason {
                 Section { Label(r, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(Theme.muted) }
@@ -285,7 +337,7 @@ struct PrivacyView: View {
     private func toggle(_ on: Bool) {
         busy = true
         Task {
-            do { try await session.setPrivacy(on) } catch { self.error = error.localizedDescription }
+            do { try await session.setPrivacy(on, method: method) } catch { self.error = error.localizedDescription }
             busy = false
         }
     }
@@ -342,12 +394,47 @@ struct DisplayView: View {
                                 Text(d.active ? "Active" : "Off").font(.footnote).foregroundStyle(d.active ? Theme.green : Theme.muted)
                             }
                             if d.active, d.width > 0 {
-                                Text("\(d.width) × \(d.height) · \(d.refreshHz) Hz").font(.footnote).foregroundStyle(Theme.muted)
+                                Text("\(d.width) × \(d.height) · \(d.refreshHz) Hz\(d.isPrimary ? " · streamed" : "")")
+                                    .font(.footnote).foregroundStyle(Theme.muted)
+                            }
+                            if d.active && !d.isVirtual {
+                                HStack(spacing: 10) {
+                                    if !d.modes.isEmpty {
+                                        Menu {
+                                            ForEach(d.modes, id: \.self) { m in
+                                                Button("\(m.w) × \(m.h) · \(m.hz) Hz") { run("res-\(d.id)") { try await session.setDisplayResolution(d.id, m) } }
+                                            }
+                                        } label: { Label("Resolution", systemImage: "aspectratio") }
+                                    }
+                                    if !d.isPrimary {
+                                        Button { run("primary-\(d.id)") { try await session.streamDisplay(d.id) } } label: {
+                                            Label("Stream this display", systemImage: "dot.radiowaves.left.and.right")
+                                        }
+                                    }
+                                }
+                                .font(.footnote)
+                                .buttonStyle(.borderless)
                             }
                         }
                         .listRowBackground(Theme.surface)
                     }
                 }
+            }
+            Section {
+                Button { InputSender.shared.tap(VK.f(11)) } label: { Label("Full screen app (F11)", systemImage: "arrow.up.left.and.arrow.down.right") }
+                Button { InputSender.shared.combo(VK.up, modifiers: .win) } label: { Label("Maximize window (Win+↑)", systemImage: "macwindow") }
+                Button { InputSender.shared.combo(VK.right, modifiers: [.win, .shift]) } label: {
+                    Label("Move window to the other screen (Win+Shift+→)", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+                .disabled(session.display.externalCount == 0)
+                Button { InputSender.shared.combo(VK.letter("P")!, modifiers: .win) } label: { Label("Windows Project menu (Win+P)", systemImage: "display.2") }
+            } header: { Text("Window") }
+            if session.display.canRestore {
+                Section {
+                    Button(role: .destructive) { run("restore") { try await session.restoreDisplayLayout() } } label: {
+                        Label("Restore original display layout", systemImage: "arrow.uturn.backward")
+                    }
+                } footer: { Text("Goes back to the layout the PC had before Orion changed anything.") }
             }
         }
         .navigationTitle("Display & projector")
@@ -356,9 +443,13 @@ struct DisplayView: View {
     }
 
     private func apply(_ mode: String) {
-        busy = mode
+        run(mode) { try await session.setDisplayMode(mode) }
+    }
+
+    private func run(_ id: String, _ action: @escaping () async throws -> Void) {
+        busy = id
         Task {
-            do { try await session.setDisplayMode(mode) } catch { self.error = error.localizedDescription }
+            do { try await action() } catch { self.error = error.localizedDescription }
             busy = nil
             await session.refreshDisplay()
         }
@@ -380,6 +471,24 @@ struct AudioView: View {
                     ForEach(AudioOutput.allCases) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
+            }
+            Section {
+                Button {
+                    session.sheet = nil  // close this sheet; the dark speaker screen takes over
+                    Task { await session.setSpeakerMode(true) }
+                } label: {
+                    HStack(spacing: 14) {
+                        Image(systemName: "hifispeaker.fill").font(.title2).frame(width: 34).foregroundStyle(Theme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Audio-only mode").foregroundStyle(Theme.text)
+                            Text("Use the iPhone as the PC's speaker; screen goes dark").font(.footnote).foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .frame(minHeight: 48)
+                }
+                .disabled(session.state != .streaming)
+            } footer: {
+                Text("The PC switches to a tiny 360p/10 fps picture that the iPhone doesn't even decode, so encoding, Wi-Fi and battery use drop to almost nothing while the sound stays full quality. The screen turns black at lowest brightness (iOS doesn't let apps switch it off); lock the iPhone any time and the sound keeps playing. \"Show screen\" brings the full picture back in about a second. Sound moves to the iPhone if it was set to Laptop.")
             }
             Section {
                 HStack {

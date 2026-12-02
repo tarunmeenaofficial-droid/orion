@@ -17,9 +17,9 @@ class WifiTuning {
 public:
     WifiTuning() = default;
     ~WifiTuning() { restore(); }
-    json apply();  // {mediaStreaming, backgroundScanOff, powerSaving:"off"|"unchanged", errors:[...]}
+    json apply();  // {mediaStreaming, powerSaving, errors:[...]}; media streaming mode for the agent's lifetime
     void restore();
-    void setStreaming(bool active);  // pauses Wi-Fi background scans while an iPhone is connected
+    void setStreaming(bool active);  // while an iPhone is connected: power saving off, background scans paused
     json state() const;
 
 private:
@@ -27,6 +27,9 @@ private:
     void* wlan_ = nullptr;  // HANDLE kept open: media streaming mode reverts when it closes
     std::vector<std::string> scanOffIfaces_;  // interface GUIDs where we turned background scan off
     bool powerChanged_ = false;
+    bool streaming_ = false;
+    void powerSavingOff(json& errors);
+    void powerSavingRestore();
     json last_ = json::object();
 };
 
@@ -49,6 +52,8 @@ bool makeNetworksPrivate();
 bool loopbackAdapterPresent();
 // Installs the "Microsoft KM-TEST Loopback Adapter" (needs admin). 0 = ok, otherwise a Win32 error.
 unsigned long installLoopbackAdapter(std::string* message);
+// Root-enumerated device + driver from an .inf (devcon-style). Needs admin. 0 = ok.
+unsigned long installRootDevice(const std::wstring& inf, const std::wstring& hardwareId, std::string* message);
 // Runs this exe elevated with --install-loopback and waits. Returns true if it succeeded.
 bool installLoopbackElevated(std::string* message);
 

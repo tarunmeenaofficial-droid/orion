@@ -9,26 +9,9 @@
    - adds one firewall rule (TCP 47900, only from your LAN and Tailscale's 100.64.0.0/10),
    - registers the **OrionAgent** scheduled task (starts at sign-in, no window, restarts if it crashes),
    - optionally installs **Tailscale**, then shows the **pairing QR code**.
-3. Optional, for Privacy mode: install the signed **Virtual Display Driver**
-   (https://github.com/VirtualDrivers/Virtual-Display-Driver/releases). Without it the Privacy toggle is
-   disabled with an explanation — Orion never fakes a "screen off" with a black overlay.
-
-**Victus tips:** keep the laptop on AC power. In Windows *Settings › System › Display › Graphics*, leave Sunshine
-on "Let Windows decide"; the PC encoder can be switched in the app (Auto / Intel Quick Sync / NVIDIA NVENC).
-Quick Sync uses less power; NVENC has more headroom for 1440p/120.
-
-## 2. iPhone app — build for free on GitHub (no Mac)
-1. Create a free GitHub account, create a **public** repository (public repos get free macOS build minutes),
-   and upload this whole folder (GitHub Desktop for Windows is easiest).
-2. Open the repo → **Actions** → **iOS** → **Run workflow**. In ~15 minutes it compiles the app and runs the
-   unit tests on an iPhone 16 Pro simulator.
-3. Open the finished run → **Artifacts** → download **Orion-unsigned-ipa** and unzip it on the laptop.
-
-## 3. Install on the iPhone with Sideloadly (free Apple ID)
-1. Install **iTunes (Apple's website version, not Microsoft Store)** and **Sideloadly** (https://sideloadly.io) on Windows.
-2. Connect the iPhone by USB, tap *Trust*. Drag `Orion-unsigned.ipa` into Sideloadly, enter your Apple ID, **Start**.
-3. On the iPhone: *Settings › General › VPN & Device Management* → trust your Apple ID.
-   *Settings › Privacy & Security › Developer Mode* → **On** (iPhone restarts).
+3. Privacy mode: keep the setup option **"Privacy mode: add a virtual display"** ticked. It installs the signed
+   open-source *Virtual Display Driver*; Windows asks once to approve the driver (click **Install**). Orion keeps
+   that virtual screen switched off except while privacy mode is on.
 4. Free Apple IDs sign apps for **7 days**: re-run Sideloadly weekly (enable its "auto refresh" with the
    Sideloadly daemon to do it over Wi-Fi). A paid Apple Developer account ($99/yr) signs for 1 year.
 
@@ -66,7 +49,14 @@ Sunshine's low-latency NVENC settings (P1, no 2-pass, 1-frame VBV, GPU clocks up
 * **Display & projector:** PC only / Duplicate / Extend / Second screen only. If the stream doesn't come back in
   15 s, Windows reverts automatically.
 * **Audio:** iPhone / Laptop / Both. iPhone-only keeps the laptop silent (Sunshine virtual speaker).
-* **Files:** originals both ways, SHA-256 verified, resumable. Received files are in the Files app › Orion › Received.
+* **Send to PC:** *Send videos* → `Downloads\iPhone Videos`, *Send photos* → `Downloads\iPhone Images`,
+  *Send files* → `Downloads\iPhone Files`. Untouched originals (HEIC/ProRAW/HEVC/ProRes, full metadata, original
+  names), with the shot date as the Windows file date. Each file's SHA-256 must match on the wire **and** when
+  re-read from the PC's disk before it shows ✓. Then *Free up iPhone space* can delete exactly those verified items
+  (they stay 30 days in Photos › Recently Deleted). Received-from-PC files are in Files › Orion › Received.
+* **Speaker mode:** control drawer › Audio › **Use iPhone as speaker**. Screen goes black, the picture pauses
+  (saves battery), PC sound keeps playing — also with the iPhone locked. **Show screen** brings the desktop back.
+* **Privacy:** control drawer › Privacy. The laptop panel turns off, your iPhone keeps showing the desktop.
 * **Stats overlay:** control drawer › **Stats** (or Settings › Stream). Shows ≈ latency (PC encode + half the
   ping + iPhone receive/decode), ping, FPS, bitrate, packet loss, and the link (e.g. *PC hotspot 5 GHz*).
 * **Stream settings:** Settings › Stream › Frame rate (60 / 120) and Codec (HEVC / H.264) apply immediately.

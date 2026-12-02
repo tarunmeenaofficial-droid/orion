@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 // Orion Agent unit + integration tests (runs on Linux/macOS against the portable core and a
 // real TLS loopback server). Build: see tests/CMakeLists.txt. No external test framework.
 #include <mbedtls/ctr_drbg.h>
@@ -179,6 +180,14 @@ public:
         Message m;
         if (readMessage(*this, m) != ReadResult::Ok) return json{{"t", "<closed>"}};
         return m.h;
+    }
+    Message callFull(json h, const Bytes& body = {}) {
+        if (!h.contains("id")) h["id"] = nextId++;
+        if (!sid.empty() && !h.contains("sid")) h["sid"] = sid;
+        writeMessage(*this, h, body.data(), body.size());
+        Message m;
+        if (readMessage(*this, m) != ReadResult::Ok) m.h = json{{"t", "<closed>"}};
+        return m;
     }
     void send(json h, const Bytes& body = {}) { writeMessage(*this, h, body.data(), body.size()); }
     json hello(const std::string& role = "control") {
@@ -394,6 +403,21 @@ static void integrationTests() {
         CHECK(ns["re"] == 501 && ns["wifi"]["band"] == "5 GHz" && ns["hotspot"]["on"] == false);
     }
     {
+        // Clipboard sync: Unicode text both ways (in the body), 1 MB limit, UTF-8 check.
+        std::string text = "Hello from iPhone \xE2\x9C\x93 \xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87";
+        auto bytes = [](const std::string& x) { return Bytes(x.begin(), x.end()); };
+        CHECK(ctl.call({{"t", "clipboard.set"}}, bytes(text))["t"] == "ok");
+        Message g = ctl.callFull({{"t", "clipboard.get"}});
+        CHECK(g.h["t"] == "ok" && std::string(g.body.begin(), g.body.end()) == text && g.h["bytes"] == text.size());
+        CHECK(ctl.call({{"t", "clipboard.set"}}, bytes("bad \xC0\xAF"))["code"] == "invalid");
+        CHECK(ctl.call({{"t", "clipboard.set"}}, Bytes((1u << 20) + 1, 'x'))["code"] == "too_large");
+        std::string big(300000, 'z');  // larger than a header could carry
+        CHECK(ctl.call({{"t", "clipboard.set"}}, bytes(big))["t"] == "ok");
+        Message g2 = ctl.callFull({{"t", "clipboard.get"}});
+        CHECK(g2.body.size() == big.size());
+        CHECK(ctl.call({{"t", "clipboard.set"}}, Bytes())["t"] == "ok");  // empty clears
+    }
+    {
         // Parallel route probes open several control connections: each keeps a valid epoch.
         TestClient probe(port, fp, &phone);
         probe.hello();
@@ -439,6 +463,52 @@ static void integrationTests() {
     CHECK(bad["code"] == "checksum" && !fs::exists(home / "files" / "downloads" / "x.bin"));
     json empty = upload(files, "tid-empty-0001", "empty.txt", Bytes{}, toHex(crypto::sha256("", 0)));
     CHECK(empty["t"] == "file.done" && fs::file_size(home / "files" / "downloads" / "empty.txt") == 0);
+    {
+        // iPhone categories land in Downloads sub-folders, keep original timestamps, verified on disk.
+        Bytes clip = randomData(2 * 1024 * 1024 + 7, 7);
+        std::string clipSha = toHex(crypto::sha256(clip));
+        const int64_t shotMs = 1700000000123LL;  // 2023-11-14
+        json acc = files.call({{"t", "file.offer"}, {"tid", "tid-iphvid-001"}, {"name", "IMG_0001.MOV"}, {"size", (uint64_t)clip.size()},
+                               {"sha256", clipSha}, {"dest", "iphone-videos"}, {"created", shotMs}, {"modified", shotMs}});
+        CHECK(acc["t"] == "file.accept");
+        for (uint64_t off = 0; off < clip.size(); off += kChunkSize) {
+            size_t n = std::min<size_t>(kChunkSize, clip.size() - off);
+            files.send({{"t", "file.chunk"}, {"tid", "tid-iphvid-001"}, {"offset", off}}, Bytes(clip.begin() + off, clip.begin() + off + n));
+        }
+        json d = files.call({{"t", "file.end"}, {"tid", "tid-iphvid-001"}});
+        fs::path v = home / "files" / "downloads" / "iPhone Videos" / "IMG_0001.MOV";
+        CHECK(d["t"] == "file.done" && d["verifiedOnDisk"] == true && d["folder"] == "iPhone Videos");
+        CHECK(fs::exists(v) && fileSha(v) == clipSha);
+        struct stat st {};
+        CHECK(stat(v.c_str(), &st) == 0 && (int64_t)st.st_mtime == shotMs / 1000);
+        json img = upload(files, "tid-iphimg-001", "IMG_0002.HEIC", Bytes{'x'}, toHex(crypto::sha256("x", 1)));
+        CHECK(img["t"] == "file.done");
+        CHECK(files.call({{"t", "file.list"}, {"dir", "iphone-files"}, {"path", ""}})["t"] == "file.listing");
+        CHECK(fs::is_directory(home / "files" / "downloads" / "iPhone Files"));
+        // Single-pass streaming: checksum sent with file.end instead of the offer.
+        Bytes big = randomData(3 * 1024 * 1024 + 99, 9);
+        std::string bigSha = toHex(crypto::sha256(big));
+        json acc2 = files.call({{"t", "file.offer"}, {"tid", "tid-stream-0001"}, {"name", "IMG_0003.MOV"}, {"size", (uint64_t)big.size()},
+                                {"dest", "iphone-videos"}});
+        CHECK(acc2["t"] == "file.accept" && acc2["offset"] == 0);
+        for (uint64_t off = 0; off < big.size(); off += kChunkSize) {
+            size_t n = std::min<size_t>(kChunkSize, big.size() - off);
+            files.send({{"t", "file.chunk"}, {"tid", "tid-stream-0001"}, {"offset", off}}, Bytes(big.begin() + off, big.begin() + off + n));
+        }
+        CHECK(files.call({{"t", "file.end"}, {"tid", "tid-stream-0001"}})["code"] == "invalid");  // no checksum at all: refused
+        json d2 = files.call({{"t", "file.end"}, {"tid", "tid-stream-0001"}, {"sha256", bigSha}});
+        CHECK(d2["t"] == "file.done" && d2["sha256"] == bigSha && fileSha(home / "files" / "downloads" / "iPhone Videos" / "IMG_0003.MOV") == bigSha);
+        // ...and a wrong end checksum discards the file.
+        CHECK(files.call({{"t", "file.offer"}, {"tid", "tid-stream-0002"}, {"name", "bad.MOV"}, {"size", 1}, {"dest", "iphone-videos"}})["t"] ==
+              "file.accept");
+        files.send({{"t", "file.chunk"}, {"tid", "tid-stream-0002"}, {"offset", 0}}, Bytes{'z'});
+        CHECK(files.call({{"t", "file.end"}, {"tid", "tid-stream-0002"}, {"sha256", std::string(64, 'b')}})["code"] == "checksum");
+        CHECK(!fs::exists(home / "files" / "downloads" / "iPhone Videos" / "bad.MOV"));
+        CHECK(files.call({{"t", "file.reveal"}, {"dir", "iphone-videos"}, {"path", "IMG_0003.MOV"}})["code"] == "unsupported");  // no desktop here
+        CHECK(files.call({{"t", "file.reveal"}, {"dir", "iphone-videos"}, {"path", "../../x"}})["code"] != "ok");
+        CHECK(files.call({{"t", "file.offer"}, {"tid", "tid-badkey-001"}, {"name", "a"}, {"size", 1}, {"sha256", std::string(64, 'a')},
+                          {"dest", "iphone-../../etc"}})["code"] == "permission");
+    }
     CHECK(files.call({{"t", "file.offer"}, {"tid", "x"}, {"name", "a"}, {"size", 1}, {"sha256", std::string(64, 'a')}})["code"] == "invalid");
     CHECK(files.call({{"t", "file.offer"}, {"tid", "tid-huge-00001"}, {"name", "a"}, {"size", (uint64_t)1 << 60},
                       {"sha256", std::string(64, 'a')}})["code"] == "no_space");

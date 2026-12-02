@@ -56,6 +56,12 @@ final class SessionModel {
     var linkStats = LinkStats()
     /// A quality/setting change is relaunching the stream (about a second).
     var adjustingQuality = false
+    /// iPhone as a speaker: screen dark, picture not decoded, PC sound keeps playing (also while the
+    /// iPhone is locked).
+    var speakerMode = false
+    private var savedBrightness: CGFloat?
+    /// Times the PC ended the stream on purpose; several in a row means back off instead of looping.
+    private var gracefulEnds: [Date] = []
     var controlMode: ControlMode = .touch
     var drawerOpen = false
     var sheet: SheetKind?
@@ -126,11 +132,19 @@ final class SessionModel {
         switch phase {
         case .background:
             InputSender.shared.releaseAll()  // never leave keys/buttons held on the PC
+            // iOS destroys video decoders in the background: keep receiving (sound continues), stop
+            // decoding until we're back, then fetch a fresh keyframe.
+            StreamEngine.shared.video.setPaused(true)
+            if speakerMode { setScreenDark(false) }  // don't leave the lock screen at zero brightness
             if !(AppSettings.shared.audioOutput != .laptop && state == .streaming) {
                 // Without active audio, iOS suspends us; end cleanly so the PC is not left mid-session.
                 Task { await suspendStream() }
             }
         case .active:
+            if speakerMode { setScreenDark(true) } else {
+                StreamEngine.shared.video.setPaused(false)
+                restoreLeftoverBrightness()
+            }
             if host != nil, !manualDisconnect, agent == nil || !(agent?.isOpen ?? false), screen != .pairing {
                 if screen == .viewer || screen == .offline || screen == .connecting { connect() }
             }
@@ -267,7 +281,7 @@ final class SessionModel {
                 let mb = RunHealth.footprintMB()
                 RunHealth.mark(streaming: true, memoryMB: mb)
                 if abs(mb - lastLogged) >= 40 {
-                    Log.info("health: memory \(mb) MB, video \(Int(StreamEngine.shared.video.measuredFps)) fps, dropped \(StreamEngine.shared.video.droppedFrames), audio underruns \(StreamEngine.shared.audio.underruns), lost packets \(StreamEngine.shared.audio.lostPackets)")
+                    Log.info("health: memory \(mb) MB, video \(Int(StreamEngine.shared.video.measuredFps)) fps, dropped \(StreamEngine.shared.video.droppedFrames), audio underruns \(StreamEngine.shared.audio.underruns), audio buffer \(StreamEngine.shared.audio.bufferMs) ms, trimmed \(StreamEngine.shared.audio.trimmedMs) ms, lost packets \(StreamEngine.shared.audio.lostPackets)")
                     lastLogged = mb
                 }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -332,7 +346,11 @@ final class SessionModel {
             adaptive = AdaptiveQuality(base: base)
             qualityOverride = nil
         }
-        let step = prefs.adaptiveQuality ? (qualityOverride ?? base) : base
+        var step = prefs.adaptiveQuality ? (qualityOverride ?? base) : base
+        // Audio-only (speaker) mode: ask the PC for a token picture (360p, 10 fps, 0.3 Mbps). The
+        // stream protocol always carries video, but this cuts the PC's encoding, the Wi-Fi traffic
+        // and the iPhone's work to almost nothing while the sound stays full quality.
+        if speakerMode { step = QualityStep(width: 640, height: 360, fps: 10, bitrateKbps: 300) }
         let (w, hgt, fps) = (step.width, step.height, step.fps)
         let riKey = Data.random(16)
         var riKeyId: UInt32 = 0
@@ -352,6 +370,7 @@ final class SessionModel {
                                hevc: prefs.preferHEVC, riKey: riKey, riKeyId: riKeyId)
         streamConfig = cfg
         StreamEngine.shared.audio.playLocally = prefs.audioOutput != .laptop
+        StreamEngine.shared.audio.lowLatency = !remote  // small audio buffer on the LAN / phone hotspot
         Log.info("stream: \(verb) app \(appId) \(w)x\(hgt)@\(fps) \(bitrate) kbps hevc=\(prefs.preferHEVC) codecs=\(codecs) via \(ip)")
         try await StreamEngine.shared.start(cfg)
         Log.info("stream: connected, waiting for first frame")
@@ -417,24 +436,31 @@ final class SessionModel {
                 controlMode = .touch
                 Orientation.request(.landscape)
             }
-            UIApplication.shared.isIdleTimerDisabled = true
+            UIApplication.shared.isIdleTimerDisabled = !speakerMode  // speaker mode may let the iPhone lock
         case .poorConnection(let poor):
             poorConnection = poor
         case .terminated(let code, let graceful):
             UIApplication.shared.isIdleTimerDisabled = false
+            exitSpeakerModeQuietly()
             InputSender.shared.releaseAll()
             Task { await StreamEngine.shared.stop() }
             if manualDisconnect { return }
             Log.warn("stream terminated (\(code), graceful: \(graceful))")
             if graceful {
-                lastError = "The PC ended the stream."
-                connect()
-                return
+                let now = Date()
+                gracefulEnds = gracefulEnds.filter { now.timeIntervalSince($0) < 60 } + [now]
+                if gracefulEnds.count < 3 {
+                    lastError = "The PC ended the stream."
+                    connect()
+                    return
+                }
             }
             // Back off instead of reconnecting in a tight loop; after a few tries the offline screen
             // explains what is wrong.
             let reason: String
             switch code {
+            case _ where graceful:
+                reason = "The PC keeps ending the stream (another streaming app, or Sunshine restarting). Retrying more slowly…"
             case ML_ERROR_NO_VIDEO_TRAFFIC: reason = "No video reached the iPhone. The PC's firewall may be blocking Sunshine (UDP 47998-48000)."
             case ML_ERROR_NO_VIDEO_FRAME: reason = "Video arrived but couldn't be shown. Try H.264 in Settings › Stream."
             case ML_ERROR_UNEXPECTED_EARLY_TERMINATION: reason = "The PC stopped the stream right after it started. Restart Sunshine on the PC and try again."
@@ -454,6 +480,7 @@ final class SessionModel {
 
     private func fail(_ reason: OfflineReason) {
         Task { await StreamEngine.shared.stop() }
+        exitSpeakerModeQuietly()
         offlineReason = reason
         state = .offline
         screen = .offline
@@ -545,7 +572,9 @@ final class SessionModel {
 
     private func handleAgentEvent(_ h: [String: Any]) {
         switch h["t"] as? String {
-        case "event.privacy": if let a = h["active"] as? Bool { privacy.active = a }
+        case "event.privacy":
+            if let a = h["active"] as? Bool { privacy.active = a }
+            if let m = h["method"] as? String { privacy.method = m }
         case "privacy.state": privacy.update(h)
         case "display.state", "event.display": display.update(h); if h["rolledBack"] as? Bool == true { Task { await refreshDisplay() } }
         case "audio.state": audio.update(h)
@@ -573,16 +602,55 @@ final class SessionModel {
         guard let agent else { throw AgentError.closed }
         let r = try await agent.call("display.set", ["mode": mode], timeout: 15)
         display.update(r)
-        // The stream is still alive if we got here: confirm so Windows keeps the change.
-        StreamEngine.shared.video.layer.sampleBufferRenderer.flush()
+        try await confirmDisplayChange(agent)
+    }
+
+    func setDisplayResolution(_ displayId: String, _ m: DisplayInfo.Mode) async throws {
+        guard let agent else { throw AgentError.closed }
+        let r = try await agent.call("display.set", ["displayId": displayId, "width": m.w, "height": m.h, "refreshHz": m.hz], timeout: 15)
+        display.update(r)
+        try await confirmDisplayChange(agent)
+    }
+
+    /// Sunshine streams the PC's primary display: make this one primary, then restart the stream on it.
+    func streamDisplay(_ displayId: String) async throws {
+        guard let agent else { throw AgentError.closed }
+        let r = try await agent.call("display.set", ["primaryId": displayId], timeout: 15)
+        display.update(r)
+        try await confirmDisplayChange(agent)
+        if state == .streaming { await applyStreamSettings() }
+    }
+
+    func restoreDisplayLayout() async throws {
+        guard let agent else { throw AgentError.closed }
+        let r = try await agent.call("display.set", ["restore": true], timeout: 15)
+        display.update(r)
         LiRequestIdrFrame()
+    }
+
+    /// Windows undoes a display change after 15 s unless it's confirmed. Confirm only once the
+    /// picture is demonstrably still arriving, so a change that kills the stream reverts by itself.
+    private func confirmDisplayChange(_ agent: AgentClient) async throws {
+        StreamEngine.shared.video.layer.sampleBufferRenderer.flush()
+        if state == .streaming && !speakerMode && UIApplication.shared.applicationState == .active {
+            let before = StreamEngine.shared.video.snapshot.framesShown
+            var alive = false
+            for i in 0..<22 {  // ~11 s
+                if i % 4 == 0 { LiRequestIdrFrame() }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if StreamEngine.shared.video.snapshot.framesShown > before + 1 { alive = true; break }
+            }
+            guard alive else {
+                throw AgentError(code: "unconfirmed", message: "The picture didn't come back after the change, so Windows will undo it in a few seconds.")
+            }
+        }
         let c = try await agent.call("display.confirm")
         display.update(c)
     }
 
-    func setPrivacy(_ on: Bool) async throws {
+    func setPrivacy(_ on: Bool, method: String = "auto") async throws {
         guard let agent else { throw AgentError.closed }
-        let r = try await agent.call("privacy.set", ["active": on], timeout: 15)
+        let r = try await agent.call("privacy.set", ["active": on, "method": method], timeout: 20)
         privacy.update(r)
         LiRequestIdrFrame()
     }
@@ -615,6 +683,114 @@ final class SessionModel {
         _ = try? await sunshine?.request("/cancel", https: true, timeout: 3)
         state = .negotiating
         do { try await startStream(host: h, ip: r.ip, remote: r.kind == .internet) } catch { scheduleRetry(.other(error.localizedDescription)) }
+    }
+
+    /// Audio-only ("speaker") mode: the iPhone plays the PC's sound with its screen dark. The video
+    /// stream is relaunched as a token 360p/10 fps/0.3 Mbps picture that isn't even decoded, so the
+    /// PC barely encodes, Wi-Fi is free for audio and the iPhone saves battery. Works with the iPhone
+    /// locked. Turning it off relaunches the full stream (picture back in about a second; sound and
+    /// picture start together, so they're in sync).
+    func setSpeakerMode(_ on: Bool) async {
+        guard on != speakerMode else { return }
+        if on {
+            guard state == .streaming else { return }
+            if AppSettings.shared.audioOutput == .laptop {
+                AppSettings.shared.audioOutput = .iphone  // sound must come to the phone
+                StreamEngine.shared.audio.playLocally = true
+            }
+            speakerMode = true
+            StreamEngine.shared.video.setPaused(true)
+            setScreenDark(true)
+            UIApplication.shared.isIdleTimerDisabled = false  // let the iPhone auto-lock; sound keeps playing
+            NowPlaying.shared.show(host: host?.name ?? "PC", muted: audio.muted)
+            Log.info("audio-only mode on")
+            if let h = host, let r = route {
+                statusText = "Audio only…"
+                await relaunchStream(host: h, route: r)
+            }
+            await refreshAudio()
+        } else {
+            speakerMode = false
+            setScreenDark(false)
+            NowPlaying.shared.hide()
+            if UIApplication.shared.applicationState != .background { StreamEngine.shared.video.setPaused(false) }
+            UIApplication.shared.isIdleTimerDisabled = state == .streaming
+            Log.info("audio-only mode off")
+            if state == .streaming || state == .negotiating, let h = host, let r = route {
+                statusText = "Bringing the picture back…"
+                await relaunchStream(host: h, route: r)
+            }
+        }
+    }
+
+    /// The stream ended or failed: leave audio-only mode without relaunching anything.
+    private func exitSpeakerModeQuietly() {
+        guard speakerMode else { return }
+        speakerMode = false
+        setScreenDark(false)
+        NowPlaying.shared.hide()
+        if UIApplication.shared.applicationState != .background { StreamEngine.shared.video.setPaused(false) }
+    }
+
+    /// Lock-screen play/pause in audio-only mode mutes/unmutes the PC.
+    func toggleMuteFromLockScreen() async {
+        await setAudio(muted: !audio.muted)
+        NowPlaying.shared.show(host: host?.name ?? "PC", muted: audio.muted)
+    }
+
+    private func setScreenDark(_ dark: Bool) {
+        guard let screen = (UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)?.screen else { return }
+        if dark {
+            if savedBrightness == nil {
+                savedBrightness = screen.brightness
+                // Survives a crash or force-quit, so the next launch can undo brightness 0.
+                UserDefaults.standard.set(Double(screen.brightness), forKey: Self.brightnessKey)
+            }
+            screen.brightness = 0
+        } else if let b = savedBrightness {
+            screen.brightness = b
+            savedBrightness = nil
+            UserDefaults.standard.removeObject(forKey: Self.brightnessKey)
+        }
+    }
+
+    private static let brightnessKey = "orion.brightnessBeforeAudioOnly"
+
+    /// Audio-only mode set the iPhone to brightness 0 and the app was killed before it could undo it.
+    private func restoreLeftoverBrightness() {
+        guard !speakerMode, savedBrightness == nil,
+              let b = UserDefaults.standard.object(forKey: Self.brightnessKey) as? Double else { return }
+        UserDefaults.standard.removeObject(forKey: Self.brightnessKey)
+        guard let screen = (UIApplication.shared.connectedScenes.first { $0 is UIWindowScene } as? UIWindowScene)?.screen,
+              screen.brightness < 0.05 else { return }
+        screen.brightness = CGFloat(max(b, 0.2))
+        Log.info("restored iPhone brightness left at 0 by an interrupted audio-only session")
+    }
+
+    /// iPhone clipboard text → PC clipboard; with `paste`, also presses Ctrl+V on the PC so it lands
+    /// at the cursor. Returns the number of characters. (iOS may ask once to allow pasting.)
+    func sendClipboardToPC(paste: Bool) async throws -> Int {
+        guard let agent else { throw AgentError.closed }
+        guard let text = UIPasteboard.general.string, !text.isEmpty else {
+            throw AgentError(code: "empty", message: "The iPhone's clipboard has no text. Copy some text first.")
+        }
+        let data = Data(text.utf8)
+        guard data.count <= 1 << 20 else { throw AgentError(code: "too_large", message: "Clipboard text is limited to 1 MB.") }
+        _ = try await agent.call("clipboard.set", body: data, timeout: 10)
+        if paste, let v = VK.letter("V") { InputSender.shared.combo(v, modifiers: .ctrl) }
+        Log.info("clipboard: \(text.count) characters iPhone → PC\(paste ? " (pasted)" : "")")
+        return text.count
+    }
+
+    /// PC clipboard text → iPhone clipboard. Returns the number of characters.
+    func copyClipboardFromPC() async throws -> Int {
+        guard let agent else { throw AgentError.closed }
+        let r = try await agent.call("clipboard.get", timeout: 10)
+        let text = String(decoding: (r["_body"] as? Data) ?? Data(), as: UTF8.self)
+        guard !text.isEmpty else { throw AgentError(code: "empty", message: "The PC's clipboard has no text. Copy some text on the PC first (Ctrl+C).") }
+        UIPasteboard.general.string = text
+        Log.info("clipboard: \(text.count) characters PC → iPhone")
+        return text.count
     }
 
     func setEncoder(_ e: HostEncoder) async throws {
@@ -676,6 +852,7 @@ final class SessionModel {
         s.lossPct = lossPct
         s.lostFrames = lost
         s.decodeMs = v.decodeMs
+        s.audioMs = StreamEngine.shared.audio.playLocally ? StreamEngine.shared.audio.bufferMs : 0
         if let cfg = streamConfig {
             s.targetFps = cfg.fps
             s.targetMbps = Double(cfg.bitrateKbps) / 1000
@@ -688,7 +865,7 @@ final class SessionModel {
             Log.info("link: \(shown) fps, \(lost) lost frames, \(drops) decoder drops, \(String(format: "%.1f", lossPct))% packets repaired, rtt \(s.rttMs ?? -1) ms")
         }
 
-        guard AppSettings.shared.adaptiveQuality, !adjustingQuality, var a = adaptive else { return }
+        guard AppSettings.shared.adaptiveQuality, !adjustingQuality, !speakerMode, var a = adaptive else { return }
         let sample = LinkSample(rttMs: rtt, framesShown: shown, lostFrames: lost, packetLossPct: lossPct,
                                 poorConnection: poorConnection, queueDrops: drops)
         let change = a.observe(sample, now: ProcessInfo.processInfo.systemUptime)
@@ -780,10 +957,21 @@ struct PrivacyState {
     var supported = false
     var active = false
     var reason: String?
+    var note: String?
+    /// "off" = laptop panel switched off (virtual display), "black" = black screen the stream can't see.
+    var method = "black"
+    var canTurnOff = false
+    var canBlack = false
     mutating func update(_ h: [String: Any]) {
         if let s = h["supported"] as? Bool { supported = s }
         if let a = h["active"] as? Bool { active = a }
+        if let m = h["method"] as? String { method = m }
+        if let ms = h["methods"] as? [String: Any] {
+            canTurnOff = ms["off"] as? Bool ?? false
+            canBlack = ms["black"] as? Bool ?? false
+        }
         reason = h["reason"] as? String
+        note = h["note"] as? String
     }
 }
 
@@ -792,6 +980,7 @@ struct DisplayInfo: Identifiable, Equatable {
     let name: String
     let isInternal: Bool
     let isVirtual: Bool
+    let isPrimary: Bool
     let active: Bool
     let width: Int, height: Int, refreshHz: Int
     let modes: [Mode]
@@ -802,9 +991,11 @@ struct DisplayState {
     var mode = "unknown"
     var displays: [DisplayInfo] = []
     var externalCount = 0
+    var canRestore = false
     var loaded = false
     mutating func update(_ h: [String: Any]) {
         if let m = h["mode"] as? String { mode = m }
+        if let c = h["canRestore"] as? Bool { canRestore = c }
         if let e = h["externalCount"] as? Int { externalCount = e }
         if let arr = h["displays"] as? [[String: Any]] {
             displays = arr.map { d in
@@ -813,6 +1004,7 @@ struct DisplayState {
                 }
                 return DisplayInfo(id: d["id"] as? String ?? UUID().uuidString, name: d["name"] as? String ?? "Display",
                                    isInternal: d["internal"] as? Bool ?? false, isVirtual: d["virtual"] as? Bool ?? false,
+                                   isPrimary: d["primary"] as? Bool ?? false,
                                    active: d["active"] as? Bool ?? false, width: d["width"] as? Int ?? 0,
                                    height: d["height"] as? Int ?? 0, refreshHz: d["refreshHz"] as? Int ?? 0, modes: modes)
             }
@@ -849,4 +1041,5 @@ struct LinkStats: Equatable {
     var band = ""
     var quality = ""
     var lowered = false
+    var audioMs = 0  // audio buffer target (sound plays this much after it arrives)
 }

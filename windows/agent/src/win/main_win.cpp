@@ -647,7 +647,12 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 bool live = g_agent && g_agent->liveSessions() > 0;
                 if (live) SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
                 else SetThreadExecutionState(ES_CONTINUOUS);
-                g_wifi.setStreaming(live);  // pause Wi-Fi background scans only while an iPhone is connected
+                // Wi-Fi low-latency settings only while an iPhone is connected; kept ~1 min after it
+                // leaves so a quick reconnect (app switch, Wi-Fi blip) doesn't flip them back and forth.
+                static int idleTicks = 0;
+                idleTicks = live ? 0 : idleTicks + 1;
+                if (live) g_wifi.setStreaming(true);
+                else if (idleTicks >= 4) g_wifi.setStreaming(false);
                 static int n = 0;
                 if (++n % 8 == 0) netCheck();  // ~2 min
             }
@@ -712,6 +717,14 @@ int handleCli(int argc, wchar_t** argv) {
         return dpapiSave(dataDir() / L"sunshine.dpapi", j.dump()) ? 0 : 1;
     }
     if (cmd == L"--version") return 0;
+    if (cmd == L"--install-vdd" && argc >= 3) {  // run by the installer (elevated): virtual display for privacy mode
+        logSetFile(narrow((dataDir() / L"agent.log").wstring()));
+        std::string msg;
+        std::wstring dir = argv[2];
+        unsigned long rc = installRootDevice(dir + L"\\MttVDD.inf", L"Root\\MttVDD", &msg);
+        OLOGI("--install-vdd: %lu %s", rc, msg.c_str());
+        return rc == 0 ? 0 : 4;
+    }
     if (cmd == L"--install-loopback") {  // run elevated by the "Set up offline hotspot" button
         logSetFile(narrow((dataDir() / L"agent.log").wstring()));
         std::string msg;

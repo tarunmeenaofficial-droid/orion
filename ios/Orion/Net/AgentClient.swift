@@ -223,6 +223,10 @@ final class AgentClient {
         if let re = (h["re"] as? NSNumber)?.int64Value, let cb = pending.removeValue(forKey: re) {
             if type == "error" {
                 cb(.failure(AgentError(code: h["code"] as? String ?? "error", message: h["message"] as? String ?? "Request failed.")))
+            } else if !body.isEmpty {
+                var withBody = h
+                withBody["_body"] = body  // reply payload (e.g. clipboard text), read with `r["_body"] as? Data`
+                cb(.success(withBody))
             } else {
                 cb(.success(h))
             }

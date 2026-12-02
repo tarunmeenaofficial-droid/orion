@@ -28,6 +28,8 @@
 		<key>UIApplicationSupportsMultipleScenes</key><false/>
 	</dict>
 	<key>UIRequiresFullScreen</key><true/>
+	<!-- Unlock ProMotion: without this iOS caps apps at 60 Hz, so a 120 FPS stream would be shown at 60. -->
+	<key>CADisableMinimumFrameDurationOnPhone</key><true/>
 	<key>UIStatusBarHidden</key><false/>
 	<key>UIViewControllerBasedStatusBarAppearance</key><true/>
 	<key>UIUserInterfaceStyle</key><string>Dark</string>

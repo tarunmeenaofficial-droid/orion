@@ -5,10 +5,14 @@ import os
 /// Windows system audio on the iPhone: Opus (48 kHz stereo, decoded with libopus) →
 /// adaptive jitter buffer → AVAudioEngine.
 ///
-/// Wi-Fi delivers audio in bursts, so the buffer starts at 60 ms and grows (up to 200 ms) each time
-/// it runs dry; it only drops audio when it is far behind. That removes the crackle / "thin" sound
-/// a too-small buffer produces. All shared state is behind one lock; the decoder's lifetime is
-/// guarded too, so a reconnect can never free it while a packet is being decoded.
+/// Latency vs. smoothness: the buffer starts small (40 ms on the LAN / phone hotspot, 80 ms over the
+/// internet) and grows by 20 ms each time it runs dry (max 160 ms), so bursts on Wi-Fi don't crackle;
+/// after 15 s without a dropout it shrinks again. A trimmer keeps the *actual* delay at the target:
+/// when more audio sits in the buffer than needed for half a second (a Wi-Fi burst, or the PC's
+/// clock running slightly fast), the excess is skipped in ≤10 ms steps with a short crossfade. Without
+/// it the delay could creep up to target + 150 ms and the sound would lag behind the picture.
+/// All shared state is behind one lock; the decoder's lifetime is guarded too, so a reconnect can
+/// never free it while a packet is being decoded.
 final class AudioRenderer {
     private var decoder: OpaquePointer?
     private var engine: AVAudioEngine?
@@ -21,8 +25,12 @@ final class AudioRenderer {
     private var ring = [Float](repeating: 0, count: 48_000 * 2)
     private var readPos = 0, writePos = 0, fill = 0
     private var priming = true
-    private var targetMs = 60
+    private var targetMs = 40
+    private var minTargetMs = 30
     private var cleanStreak = 0  // frames rendered without an underrun (to shrink the buffer again)
+    private var windowMin = Int.max  // smallest fill seen in the current half-second window
+    private var windowFrames = 0
+    private var dropPending = 0      // interleaved samples still to skip to get back to the target
     private let lock: UnsafeMutablePointer<os_unfair_lock_s> = {
         let p = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
         p.initialize(to: os_unfair_lock_s())
@@ -42,6 +50,9 @@ final class AudioRenderer {
 
     /// When false (output = laptop only) packets are discarded without decoding.
     var playLocally = true
+    /// Set before a stream starts: true on the LAN / phone hotspot (small buffer), false over the internet.
+    var lowLatency = true
+    private(set) var trimmedMs = 0  // audio skipped to keep the delay low (diagnostics)
     private(set) var underruns = 0
     private(set) var lostPackets = 0
     private var observers: [NSObjectProtocol] = []  // main thread only
@@ -60,7 +71,10 @@ final class AudioRenderer {
         os_unfair_lock_lock(lock)
         self.channels = Int(channels)
         self.samplesPerFrame = Int(samplesPerFrame)
-        readPos = 0; writePos = 0; fill = 0; priming = true; targetMs = 60; cleanStreak = 0
+        readPos = 0; writePos = 0; fill = 0; priming = true; cleanStreak = 0
+        targetMs = lowLatency ? 40 : 80
+        minTargetMs = lowLatency ? 30 : 60
+        windowMin = Int.max; windowFrames = 0; dropPending = 0
         os_unfair_lock_unlock(lock)
         os_unfair_lock_unlock(decoderLock)
         Log.info("audio: \(sampleRate) Hz, \(channels) ch, \(samplesPerFrame) samples/packet")
@@ -76,7 +90,7 @@ final class AudioRenderer {
         do {
             try session.setCategory(.playback, mode: .moviePlayback, options: [])
             try session.setPreferredSampleRate(Double(sampleRate))
-            try session.setPreferredIOBufferDuration(0.01)
+            try session.setPreferredIOBufferDuration(0.005)  // 5 ms hardware buffer: less delay
             try session.setActive(true)
         } catch {
             Log.warn("audio session: \(error.localizedDescription)")
@@ -108,6 +122,11 @@ final class AudioRenderer {
         // it rather than restarting the old one (restarting a stale graph can crash AVAudioEngine).
         observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             Log.info("audio: output changed, rebuilding")
+            self?.restartEngine()
+        })
+        // iOS restarted its audio system (rare, e.g. after a crash in another app): rebuild everything.
+        observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Log.warn("audio: media services were reset, rebuilding")
             self?.restartEngine()
         })
     }
@@ -191,15 +210,50 @@ final class AudioRenderer {
         let needed = frames * ch
         let target = targetMs * sampleRate / 1000 * ch
         if priming && fill >= target { priming = false }
+
+        // Keep the real delay at the target: measure the lowest fill over half a second; whatever
+        // stays above target + 10 ms is surplus delay and is skipped (≤10 ms per callback).
+        var fadeFrom = -1
+        if !priming {
+            windowMin = min(windowMin, fill)
+            windowFrames += frames
+            if windowFrames >= sampleRate / 2 {
+                let slack = 10 * sampleRate / 1000 * ch
+                if windowMin != Int.max && windowMin > target + slack { dropPending = windowMin - target }
+                windowMin = Int.max
+                windowFrames = 0
+            }
+            if dropPending > 0 {
+                var d = min(dropPending, 10 * sampleRate / 1000 * ch, fill - needed)
+                d -= d % ch
+                if d > 0 {
+                    fadeFrom = readPos
+                    readPos = (readPos + d) % cap
+                    fill -= d
+                    dropPending -= d
+                    trimmedMs += d / ch * 1000 / sampleRate
+                } else {
+                    dropPending = 0
+                }
+            }
+        }
+
         let available = priming ? 0 : min(fill, needed)
         let start = readPos
+        let fade = fadeFrom >= 0 ? min(64, frames) : 0
         ring.withUnsafeBufferPointer { src in
             // No allocation on the real-time audio thread.
             for c in 0..<min(ch, abl.count) {
                 guard let out = abl[c].mData?.assumingMemoryBound(to: Float.self) else { continue }
                 var idx = c
                 for f in 0..<frames {
-                    out[f] = idx < available ? src[(start + idx) % cap] : 0
+                    var v: Float = idx < available ? src[(start + idx) % cap] : 0
+                    if f < fade {
+                        // Crossfade from the skipped-over audio so the jump doesn't click.
+                        let t = Float(f + 1) / Float(fade + 1)
+                        v = src[(fadeFrom + idx) % cap] * (1 - t) + v * t
+                    }
+                    out[f] = v
                     idx += ch
                 }
             }
@@ -211,15 +265,25 @@ final class AudioRenderer {
             underruns += 1
             priming = true
             cleanStreak = 0
-            targetMs = min(targetMs + 20, 200)
+            dropPending = 0
+            windowMin = Int.max
+            windowFrames = 0
+            targetMs = min(targetMs + 20, 160)
         } else if !priming {
             cleanStreak += frames
-            if cleanStreak > sampleRate * 30 && targetMs > 60 {  // 30 s smooth: lower latency again
-                targetMs -= 10
+            if cleanStreak > sampleRate * 15 && targetMs > minTargetMs {  // 15 s smooth: lower latency again
+                targetMs = max(targetMs - 10, minTargetMs)
                 cleanStreak = 0
             }
         }
         os_unfair_lock_unlock(lock)
+    }
+
+    /// Current buffer target in ms (diagnostics / stats overlay).
+    var bufferMs: Int {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        return targetMs
     }
 
     func cleanup() {
