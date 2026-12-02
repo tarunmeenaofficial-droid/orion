@@ -72,6 +72,12 @@ Sunshine at stream launch (`localAudioPlayMode`) plus local mute on the phone.
 
 `file.reveal{dir, path}` opens Explorer on the PC at that folder, with the file selected.
 
+## USB cable link
+With the iPhone plugged in, the agent asks Apple Mobile Device Service (usbmux, 127.0.0.1:27015 on Windows) for USB devices
+and opens TCP tunnels to port 47901 on the iPhone (`Connect` with PortNumber in network byte order), keeping two spares.
+The app pipes local connections to 127.0.0.1:47902 into a spare tunnel; the normal pinned TLS session (agent = TLS server)
+runs end to end through it. `net.status.usb = {attached, ready, serial, speedMbps, service}`. Transfers prefer the cable.
+
 ## Clipboard (permission `input`; text only, UTF-8, ≤ 1 MiB)
 `clipboard.set{}` + body = UTF-8 text → `ok` (invalid UTF-8 → `invalid`, > 1 MiB → `too_large`).
 `clipboard.get{}` → `ok{bytes}` + body = the PC clipboard's text (CF_UNICODETEXT). Text travels in the body because

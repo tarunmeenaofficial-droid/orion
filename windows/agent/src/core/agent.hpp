@@ -9,6 +9,7 @@
 #include "platform.hpp"
 #include "tls.hpp"
 #include "transfer.hpp"
+#include "usbmux.hpp"
 
 namespace orion {
 
@@ -67,6 +68,7 @@ private:
 
     Platform& p_;
     TlsServer server_;
+    std::unique_ptr<UsbLink> usb_;  // cable tunnels to the iPhone (Apple Mobile Device Service)
     crypto::Identity identity_;
     std::string hostId_;
 

@@ -1,7 +1,7 @@
 ; Orion for Windows - installer (Inno Setup 6). Built by .github/workflows/windows.yml:
-;   ISCC.exe /DAppVersion=1.5.0 /DBuildDir=<folder with OrionAgent.exe> windows\installer\orion.iss
+;   ISCC.exe /DAppVersion=1.7.0 /DBuildDir=<folder with OrionAgent.exe> windows\installer\orion.iss
 #ifndef AppVersion
-  #define AppVersion "1.5.0"
+  #define AppVersion "1.7.0"
 #endif
 #ifndef BuildDir
   #define BuildDir "..\..\build\agent\Release"
@@ -32,17 +32,12 @@ MinVersion=10.0.17763
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
-Name: "vdd"; Description: "Privacy mode: add a virtual display so the laptop screen can turn off while you stream (Windows asks to approve the driver)"
 Name: "tailscale"; Description: "Install Tailscale (use Orion away from home Wi-Fi)"; Flags: unchecked
 
 [Files]
 Source: "{#BuildDir}\OrionAgent.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "configure.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-; Signed Virtual Display Driver (github.com/VirtualDrivers/Virtual-Display-Driver, MIT), fetched by CI
-; with a pinned SHA-256, plus Orion's settings for it.
-Source: "vdd\*"; DestDir: "{app}\vdd"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "vdd_settings.xml"; DestDir: "{app}\vdd"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Orion"; Filename: "{app}\OrionAgent.exe"; Comment: "Control this PC from your iPhone"
@@ -82,7 +77,6 @@ begin
   WizardForm.StatusLabel.Caption := 'Setting up the streaming service and starting Orion... (this can take a minute)';
   Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\configure.ps1') + '"';
   if WizardIsTaskSelected('tailscale') then Params := Params + ' -Tailscale';
-  if WizardIsTaskSelected('vdd') then Params := Params + ' -Vdd';
   if not RunHidden(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, Code) then Code := -1;
   if Code <> 0 then
   begin

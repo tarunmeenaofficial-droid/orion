@@ -43,9 +43,15 @@ public:
     void stop();
     uint16_t port() const { return port_; }
     size_t activeConnections() const { return active_.load(); }
+    // Serve an already-connected socket that *we* opened (USB cable tunnel to the iPhone): the TLS
+    // roles stay the same (agent = server), only the TCP direction is reversed. The socket may sit
+    // idle until the iPhone uses it; `onFirstByte` runs when it does (to keep a spare tunnel ready).
+    // Takes ownership of `fd`. Returns false when the connection limit is reached.
+    bool adoptSocket(int fd, const std::string& peerLabel, std::function<void()> onFirstByte);
 
 private:
     void acceptLoop();
+    void serve(std::shared_ptr<TlsConnection> conn, std::function<void()> onFirstByte);
     struct Impl;
     std::unique_ptr<Impl> d;
     Handler handler_;

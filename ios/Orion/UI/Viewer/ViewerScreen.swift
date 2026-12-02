@@ -15,9 +15,14 @@ struct ViewerScreen: View {
             }
         }
         .overlay {
-            if session.speakerMode { SpeakerModeOverlay().transition(.opacity) }
+            if session.speakerMode {
+                SpeakerModeOverlay().transition(.opacity)
+            } else if session.transferBoost {
+                TurboTransferOverlay().transition(.opacity)
+            }
         }
         .animation(.easeInOut(duration: 0.25), value: session.speakerMode)
+        .animation(.easeInOut(duration: 0.25), value: session.transferBoost)
         .sheet(item: $s.sheet) { kind in
             SheetRouter(kind: kind).presentationDetents(kind == .settings || kind == .transfer ? [.large] : [.medium, .large])
         }
@@ -29,6 +34,69 @@ struct ViewerScreen: View {
 /// the audio controls. Touches stay here, so nothing reaches the PC by accident. iOS doesn't let
 /// apps switch the screen off, so: black + brightness 0, and auto-lock is allowed (or press the side
 /// button) while the sound keeps playing.
+/// Turbo transfer: the desktop picture is paused while files move at full speed. Shows the
+/// transfer's progress and gives the picture back on request.
+struct TurboTransferOverlay: View {
+    @Environment(SessionModel.self) private var session
+
+    private var transfers: TransferManager { session.transfers }
+    private var current: TransferManager.Item? {
+        transfers.items.first { [.sending, .receiving, .verifying, .hashing].contains($0.status) }
+    }
+    private var waiting: Int { transfers.items.filter { $0.status == .queued }.count }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.92).ignoresSafeArea()
+            VStack(spacing: 14) {
+                Image(systemName: "bolt.horizontal.circle.fill")
+                    .font(.system(size: 46))
+                    .foregroundStyle(.white.opacity(0.3))
+                    .symbolEffect(.pulse, options: .repeating)
+                Text("Turbo transfer").font(.headline).foregroundStyle(.white.opacity(0.75))
+                Text("The screen is paused so your files get the full connection.")
+                    .font(.caption).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
+                if let it = current {
+                    VStack(spacing: 6) {
+                        Text(it.name).font(.subheadline).foregroundStyle(.white.opacity(0.8)).lineLimit(1).truncationMode(.middle)
+                        ProgressView(value: it.size > 0 ? min(Double(it.transferred) / Double(it.size), 1) : 0)
+                            .tint(.white.opacity(0.6))
+                        Text(detail(it)).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.5))
+                    }
+                    .frame(maxWidth: 360)
+                } else {
+                    ProgressView().tint(.white.opacity(0.5))
+                }
+                if waiting > 0 {
+                    Text("\(waiting) more waiting").font(.caption).foregroundStyle(.white.opacity(0.4))
+                }
+                HStack(spacing: 12) {
+                    Button("Show screen") { Task { await session.showScreenDuringTransfer() } }
+                        .buttonStyle(.bordered).tint(.white)
+                    Button("Transfers") { session.sheet = .transfer }
+                        .buttonStyle(.bordered).tint(.white)
+                }
+                .padding(.top, 6)
+                Text("The picture comes back by itself when the transfer finishes.")
+                    .font(.caption2).foregroundStyle(.white.opacity(0.3))
+            }
+            .padding(24)
+        }
+    }
+
+    private func detail(_ it: TransferManager.Item) -> String {
+        let pct = it.size > 0 ? Int(Double(it.transferred) * 100 / Double(it.size)) : 0
+        let mbps = it.bytesPerSecond / 1_000_000
+        var t = "\(pct)%"
+        if mbps > 0.05 { t += String(format: " · %.1f MB/s", mbps) }
+        if mbps > 0.05, it.size > it.transferred {
+            let secs = Int(Double(it.size - it.transferred) / it.bytesPerSecond)
+            t += secs >= 60 ? " · \(secs / 60) min \(secs % 60) s left" : " · \(secs) s left"
+        }
+        return t
+    }
+}
+
 struct SpeakerModeOverlay: View {
     @Environment(SessionModel.self) private var session
     @State private var volume = 0.0

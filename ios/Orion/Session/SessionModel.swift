@@ -59,6 +59,9 @@ final class SessionModel {
     /// iPhone as a speaker: screen dark, picture not decoded, PC sound keeps playing (also while the
     /// iPhone is locked).
     var speakerMode = false
+    /// Turbo transfer is active: the desktop picture is paused so files move at full speed.
+    var transferBoost = false
+    private var boostDeclined = false  // "Show screen" was tapped during this batch of transfers
     private var savedBrightness: CGFloat?
     /// Times the PC ended the stream on purpose; several in a row means back off instead of looping.
     private var gracefulEnds: [Date] = []
@@ -108,6 +111,7 @@ final class SessionModel {
         }
         pathMonitor.start(queue: DispatchQueue(label: "orion.path"))
         StreamEngine.shared.onEvent = { [weak self] e in Task { @MainActor in self?.handleStream(e) } }
+        CableLink.shared.start()  // USB cable transfers: ready whenever the iPhone is plugged into the PC
     }
 
     // MARK: Lifecycle
@@ -141,8 +145,9 @@ final class SessionModel {
                 Task { await suspendStream() }
             }
         case .active:
+            CableLink.shared.start()
             if speakerMode { setScreenDark(true) } else {
-                StreamEngine.shared.video.setPaused(false)
+                if !transferBoost { StreamEngine.shared.video.setPaused(false) }
                 restoreLeftoverBrightness()
             }
             if host != nil, !manualDisconnect, agent == nil || !(agent?.isOpen ?? false), screen != .pairing {
@@ -350,7 +355,8 @@ final class SessionModel {
         // Audio-only (speaker) mode: ask the PC for a token picture (360p, 10 fps, 0.3 Mbps). The
         // stream protocol always carries video, but this cuts the PC's encoding, the Wi-Fi traffic
         // and the iPhone's work to almost nothing while the sound stays full quality.
-        if speakerMode { step = QualityStep(width: 640, height: 360, fps: 10, bitrateKbps: 300) }
+        // Turbo transfer uses the same token picture: Wi-Fi and the PC give everything to the files.
+        if speakerMode || transferBoost { step = QualityStep(width: 640, height: 360, fps: 10, bitrateKbps: 300) }
         let (w, hgt, fps) = (step.width, step.height, step.fps)
         let riKey = Data.random(16)
         var riKeyId: UInt32 = 0
@@ -369,7 +375,7 @@ final class SessionModel {
                                codecSupport: codecs, width: w, height: hgt, fps: fps, bitrateKbps: bitrate, remote: remote,
                                hevc: prefs.preferHEVC, riKey: riKey, riKeyId: riKeyId)
         streamConfig = cfg
-        StreamEngine.shared.audio.playLocally = prefs.audioOutput != .laptop
+        StreamEngine.shared.audio.playLocally = prefs.audioOutput != .laptop && !transferBoost  // turbo: sound off too
         StreamEngine.shared.audio.lowLatency = !remote  // small audio buffer on the LAN / phone hotspot
         Log.info("stream: \(verb) app \(appId) \(w)x\(hgt)@\(fps) \(bitrate) kbps hevc=\(prefs.preferHEVC) codecs=\(codecs) via \(ip)")
         try await StreamEngine.shared.start(cfg)
@@ -442,6 +448,7 @@ final class SessionModel {
         case .terminated(let code, let graceful):
             UIApplication.shared.isIdleTimerDisabled = false
             exitSpeakerModeQuietly()
+            exitTransferBoostQuietly()
             InputSender.shared.releaseAll()
             Task { await StreamEngine.shared.stop() }
             if manualDisconnect { return }
@@ -632,7 +639,7 @@ final class SessionModel {
     /// picture is demonstrably still arriving, so a change that kills the stream reverts by itself.
     private func confirmDisplayChange(_ agent: AgentClient) async throws {
         StreamEngine.shared.video.layer.sampleBufferRenderer.flush()
-        if state == .streaming && !speakerMode && UIApplication.shared.applicationState == .active {
+        if state == .streaming && !speakerMode && !transferBoost && UIApplication.shared.applicationState == .active {
             let before = StreamEngine.shared.video.snapshot.framesShown
             var alive = false
             for i in 0..<22 {  // ~11 s
@@ -713,7 +720,7 @@ final class SessionModel {
             speakerMode = false
             setScreenDark(false)
             NowPlaying.shared.hide()
-            if UIApplication.shared.applicationState != .background { StreamEngine.shared.video.setPaused(false) }
+            if UIApplication.shared.applicationState != .background && !transferBoost { StreamEngine.shared.video.setPaused(false) }
             UIApplication.shared.isIdleTimerDisabled = state == .streaming
             Log.info("audio-only mode off")
             if state == .streaming || state == .negotiating, let h = host, let r = route {
@@ -721,6 +728,54 @@ final class SessionModel {
                 await relaunchStream(host: h, route: r)
             }
         }
+    }
+
+    // MARK: Turbo transfer
+
+    /// Called by the transfer queue before it moves a file. With "Turbo transfer" on and the desktop
+    /// on screen, the picture is paused (token stream, not decoded) so the transfer gets the whole
+    /// Wi-Fi link and the PC's attention; the agent connection and the session stay up.
+    func transferStarted() async {
+        guard AppSettings.shared.turboTransfers, !transferBoost, !boostDeclined, !speakerMode, state == .streaming else { return }
+        await setTransferBoost(true)
+    }
+
+    /// Called when no transfer is left: the picture comes back by itself.
+    func transferFinished() async {
+        boostDeclined = false
+        if transferBoost { await setTransferBoost(false) }
+    }
+
+    /// "Show screen" during a transfer: picture back now; the transfer continues at shared speed.
+    func showScreenDuringTransfer() async {
+        boostDeclined = true
+        await setTransferBoost(false)
+    }
+
+    private func setTransferBoost(_ on: Bool) async {
+        guard on != transferBoost else { return }
+        transferBoost = on
+        if on {
+            InputSender.shared.releaseAll()
+            StreamEngine.shared.video.setPaused(true)
+            StreamEngine.shared.audio.playLocally = false  // picture and sound off: everything goes to the files
+        } else {
+            StreamEngine.shared.audio.playLocally = AppSettings.shared.audioOutput != .laptop
+            if !speakerMode && UIApplication.shared.applicationState != .background { StreamEngine.shared.video.setPaused(false) }
+        }
+        Log.info(on ? "turbo transfer: screen paused while files move" : "turbo transfer: screen back")
+        if (state == .streaming || state == .negotiating) && !speakerMode, let h = host, let r = route {
+            statusText = on ? "Pausing the screen for a faster transfer…" : "Bringing the picture back…"
+            await relaunchStream(host: h, route: r)
+        }
+    }
+
+    /// The stream ended or failed while boosting: just drop the flag (the next stream is normal).
+    private func exitTransferBoostQuietly() {
+        guard transferBoost else { return }
+        transferBoost = false
+        StreamEngine.shared.audio.playLocally = AppSettings.shared.audioOutput != .laptop
+        if !speakerMode && UIApplication.shared.applicationState != .background { StreamEngine.shared.video.setPaused(false) }
     }
 
     /// The stream ended or failed: leave audio-only mode without relaunching anything.
@@ -865,7 +920,11 @@ final class SessionModel {
             Log.info("link: \(shown) fps, \(lost) lost frames, \(drops) decoder drops, \(String(format: "%.1f", lossPct))% packets repaired, rtt \(s.rttMs ?? -1) ms")
         }
 
-        guard AppSettings.shared.adaptiveQuality, !adjustingQuality, !speakerMode, var a = adaptive else { return }
+        // While files move over the same Wi-Fi, the congestion is our own transfer: changing the stream
+        // quality then only makes the picture pause and come back again and again (each change is a
+        // relaunch). Quality is left alone until the transfer is done.
+        guard AppSettings.shared.adaptiveQuality, !adjustingQuality, !speakerMode, !transferBoost, !transfers.isBusy,
+              var a = adaptive else { return }
         let sample = LinkSample(rttMs: rtt, framesShown: shown, lostFrames: lost, packetLossPct: lossPct,
                                 poorConnection: poorConnection, queueDrops: drops)
         let change = a.observe(sample, now: ProcessInfo.processInfo.systemUptime)
@@ -913,9 +972,12 @@ final class SessionModel {
         }
     }
 
-    private func refreshNetInfo() async {
+    func refreshNetInfo() async {
         guard let agent, let r = try? await agent.call("net.status", timeout: 4) else { return }
         netInfo = r
+        if let u = r["usb"] as? [String: Any] {
+            CableStatus.shared.linkMbps = (u["attached"] as? Bool ?? false) ? (u["speedMbps"] as? Int ?? 0) : 0
+        }
         linkStats.band = bandText()
         if let pub = r["publicNetwork"] as? Bool, pub {
             Log.warn("PC says its network is Public: Windows Firewall may block parts of the stream")

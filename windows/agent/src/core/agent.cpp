@@ -1,6 +1,7 @@
 #include "agent.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cctype>
 
 #include "paths.hpp"
@@ -133,8 +134,14 @@ bool Agent::start(uint16_t port, const std::string& bindIp) {
             else graceCv_.wait(lk);
         }
     });
-    return server_.start(identity_.certPem, identity_.keyPem, bindIp, port,
-                         [this](std::shared_ptr<TlsConnection> c) { handleConnection(std::move(c)); });
+    if (!server_.start(identity_.certPem, identity_.keyPem, bindIp, port,
+                       [this](std::shared_ptr<TlsConnection> c) { handleConnection(std::move(c)); }))
+        return false;
+    if (!std::getenv("ORION_NO_USB")) {
+        usb_ = std::make_unique<UsbLink>(server_);
+        usb_->start();
+    }
+    return true;
 }
 
 void Agent::stop() {
@@ -146,6 +153,7 @@ void Agent::stop() {
     }
     graceCv_.notify_all();
     if (graceThread_.joinable()) graceThread_.join();
+    if (usb_) usb_->stop();
     server_.stop();
     p_.privacyRestore();
 }
@@ -450,7 +458,11 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
         return nullptr;
     }
     if (t == "display.wake") { p_.wakeDisplay(); return okFor(m); }
-    if (t == "net.status") return okFor(m, p_.netStatus());
+    if (t == "net.status") {
+        json ns = p_.netStatus();
+        ns["usb"] = usb_ ? usb_->status() : json{{"attached", false}, {"ready", false}};
+        return okFor(m, ns);
+    }
     if (t == "display.get") { need("display"); return okFor(m, p_.displayGet()); }
     if (t == "display.set" || t == "display.mode") { need("display"); return remember(okFor(m, p_.displaySet(m.h))); }
     if (t == "display.confirm") { need("display"); return okFor(m, p_.displayConfirm()); }
@@ -458,7 +470,8 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
     if (t == "privacy.set") {
         need("display");
         bool active = m.h.value("active", false);
-        json r = p_.privacySet(active, m.h.value("method", std::string("auto")));
+        // Virtual display removed from Orion (1.7.0): privacy always uses the black screen.
+        json r = p_.privacySet(active, "black");
         {
             std::lock_guard<std::mutex> lk(mu_);
             privacyOwner_ = active ? dev.fingerprint : "";

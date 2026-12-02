@@ -14,8 +14,10 @@ final class FileByteReader: ByteReader {
     private let fh: FileHandle
     private let url: URL
     private let scoped: Bool
+    private let readSize: Int
 
-    init(url: URL, securityScoped: Bool) throws {
+    init(url: URL, securityScoped: Bool, readSize: Int = 1 << 20) throws {
+        self.readSize = readSize
         let s = securityScoped && url.startAccessingSecurityScopedResource()
         do {
             fh = try FileHandle(forReadingFrom: url)
@@ -28,7 +30,7 @@ final class FileByteReader: ByteReader {
     }
 
     func read() throws -> Data? {
-        guard let d = try fh.read(upToCount: 1 << 20), !d.isEmpty else { return nil }
+        guard let d = try fh.read(upToCount: readSize), !d.isEmpty else { return nil }
         return d
     }
 

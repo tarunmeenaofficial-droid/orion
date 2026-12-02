@@ -325,6 +325,8 @@ final class AgentClient {
     var isOpen: Bool { queue.sync { !closed } }
 
     func close() { queue.async { self.shutdown(nil) } }
+    /// The connection has ended (closed by either side or failed).
+    var isClosed: Bool { queue.sync { closed } }
 
     private func shutdown(_ error: Error?) {
         guard !closed else { return }

@@ -188,35 +188,66 @@ void TlsServer::acceptLoop() {
         else if (ipLen == 16) inet_ntop(AF_INET6, ip, ipStr, sizeof ipStr);
         conn->peerAddr_ = ipStr;
         active_++;
-        std::thread([this, conn] {
-            auto& ssl = conn->d->ssl;
-            bool ok = mbedtls_ssl_setup(&ssl, &d->conf) == 0;
-            if (ok) {
-                mbedtls_ssl_set_bio(&ssl, &conn->d->net, mbedtls_net_send, nullptr, mbedtls_net_recv_timeout);
-                uint64_t deadline = monotonicMs() + 10000;
-                int rc;
-                while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
-                    if ((rc == MBEDTLS_ERR_SSL_TIMEOUT || rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) &&
-                        monotonicMs() < deadline && running_)
-                        continue;
-                    OLOGW("handshake from %s failed: %s", conn->peerAddr_.c_str(), mbedErr(rc).c_str());
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) {
-                if (const mbedtls_x509_crt* peer = mbedtls_ssl_get_peer_cert(&ssl))
-                    conn->peerFp_ = toHex(crypto::sha256(peer->raw.p, peer->raw.len));
-                try {
-                    handler_(conn);
-                } catch (const std::exception& e) {
-                    OLOGE("connection handler exception: %s", e.what());
-                }
-            }
-            conn->close();
-            active_--;
-        }).detach();
+        serve(conn, nullptr);
     }
+}
+
+bool TlsServer::adoptSocket(int fd, const std::string& peerLabel, std::function<void()> onFirstByte) {
+    auto conn = std::shared_ptr<TlsConnection>(new TlsConnection());
+    conn->d->net.fd = fd;  // freed with the connection
+    if (!running_ || active_.load() >= 32) return false;
+    conn->peerAddr_ = peerLabel;
+    active_++;
+    serve(conn, std::move(onFirstByte));
+    return true;
+}
+
+void TlsServer::serve(std::shared_ptr<TlsConnection> conn, std::function<void()> onFirstByte) {
+    std::thread([this, conn, onFirstByte] {
+        auto& ssl = conn->d->ssl;
+        bool ok = true;
+        if (onFirstByte) {
+            // Spare tunnel: wait (as long as the agent runs) until the iPhone starts its handshake.
+            for (;;) {
+                if (!running_ || conn->closed()) { ok = false; break; }
+                int pr = mbedtls_net_poll(&conn->d->net, MBEDTLS_NET_POLL_READ, 500);
+                if (pr < 0) { ok = false; break; }
+                if (pr > 0) break;
+            }
+            if (ok) {
+                // Readable can also mean "closed": peek so an unplugged cable isn't counted as use.
+                char b;
+                int n = (int)::recv(conn->d->net.fd, &b, 1, MSG_PEEK);
+                ok = n == 1;
+            }
+            try { onFirstByte(); } catch (...) {}
+        }
+        ok = ok && mbedtls_ssl_setup(&ssl, &d->conf) == 0;
+        if (ok) {
+            mbedtls_ssl_set_bio(&ssl, &conn->d->net, mbedtls_net_send, nullptr, mbedtls_net_recv_timeout);
+            uint64_t deadline = monotonicMs() + 10000;
+            int rc;
+            while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
+                if ((rc == MBEDTLS_ERR_SSL_TIMEOUT || rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) &&
+                    monotonicMs() < deadline && running_)
+                    continue;
+                OLOGW("handshake from %s failed: %s", conn->peerAddr_.c_str(), mbedErr(rc).c_str());
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            if (const mbedtls_x509_crt* peer = mbedtls_ssl_get_peer_cert(&ssl))
+                conn->peerFp_ = toHex(crypto::sha256(peer->raw.p, peer->raw.len));
+            try {
+                handler_(conn);
+            } catch (const std::exception& e) {
+                OLOGE("connection handler exception: %s", e.what());
+            }
+        }
+        conn->close();
+        active_--;
+    }).detach();
 }
 
 void TlsServer::stop() {

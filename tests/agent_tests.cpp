@@ -9,6 +9,10 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 #include <sys/resource.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <condition_variable>
+#include <deque>
 #include <unistd.h>
 
 #include <cstring>
@@ -113,14 +117,15 @@ public:
     int64_t nextId = 1;
     std::string sid;
 
-    TestClient(uint16_t port, const std::string& serverFp, const ClientIdentity* id, int tlsMax = 0) {
+    TestClient(uint16_t port, const std::string& serverFp, const ClientIdentity* id, int tlsMax = 0, int existingFd = -1) {
         mbedtls_net_init(&net);
         mbedtls_ssl_init(&ssl);
         mbedtls_ssl_config_init(&conf);
         mbedtls_x509_crt_init(&cert);
         mbedtls_pk_init(&key);
         pin.expectedFp = serverFp;
-        if (mbedtls_net_connect(&net, "127.0.0.1", std::to_string(port).c_str(), MBEDTLS_NET_PROTO_TCP)) return;
+        if (existingFd >= 0) net.fd = existingFd;  // e.g. the far end of a USB cable tunnel
+        else if (mbedtls_net_connect(&net, "127.0.0.1", std::to_string(port).c_str(), MBEDTLS_NET_PROTO_TCP)) return;
         mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
         mbedtls_ssl_conf_rng(&conf, crypto::rngCallback, nullptr);
         mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
@@ -297,10 +302,121 @@ static void unitTests() {
     crypto::Identity idn;
     CHECK(crypto::generateIdentity("test", idn) && idn.fingerprintHex.size() == 64 && idn.keyPem.find("PRIVATE KEY") != std::string::npos);
     CHECK(validTransferId("abcdef12-3456") && !validTransferId("../../x") && !validTransferId("short"));
+    {
+        std::string x = usbmux::plistDict({{"MessageType", "Connect"}}, {{"DeviceID", 3}, {"PortNumber", 7611}});
+        int64_t n = 0;
+        std::string t;
+        CHECK(usbmux::plistInt(x, "PortNumber", n) && n == 7611 && usbmux::plistString(x, "MessageType", t) && t == "Connect");
+        auto devs = usbmux::parseDeviceList(
+            "<array><dict><key>DeviceID</key><integer>4</integer><key>Properties</key><dict><key>ConnectionSpeed</key>"
+            "<integer>5000000000</integer><key>ConnectionType</key><string>USB</string><key>DeviceID</key><integer>4</integer>"
+            "<key>SerialNumber</key><string>X1</string></dict></dict><dict><key>DeviceID</key><integer>9</integer>"
+            "<key>Properties</key><dict><key>ConnectionType</key><string>Network</string><key>DeviceID</key><integer>9</integer>"
+            "</dict></dict></array>");
+        CHECK(devs.size() == 2 && devs[0].id == 4 && devs[0].connectionType == "USB" && devs[0].speedBps == 5000000000LL &&
+              devs[0].serial == "X1" && devs[1].connectionType == "Network");
+    }
 }
+
+// ---------------------------------------------------------------- fake usbmux daemon (USB cable)
+// Plays Apple Mobile Device Service: lists one iPhone on USB once `attached`, answers Connect to the
+// app's port and then hands the raw socket to the test, which plays the iPhone end of the tunnel.
+struct FakeUsbmuxd {
+    mbedtls_net_context listen;
+    uint16_t port = 0;
+    std::atomic<bool> attached{false}, running{true};
+    std::atomic<int> connects{0}, badPorts{0};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<int> tunnels;  // phone ends waiting to be used
+    std::thread th;
+
+    FakeUsbmuxd() {
+        mbedtls_net_init(&listen);
+        mbedtls_net_bind(&listen, "127.0.0.1", "0", MBEDTLS_NET_PROTO_TCP);
+        sockaddr_in a{};
+        socklen_t l = sizeof a;
+        getsockname(listen.fd, (sockaddr*)&a, &l);
+        port = ntohs(a.sin_port);
+        th = std::thread([this] { run(); });
+    }
+    ~FakeUsbmuxd() {
+        running = false;
+        if (th.joinable()) th.join();
+        mbedtls_net_free(&listen);
+        for (int fd : tunnels) ::close(fd);
+    }
+    static uint32_t rd32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+    static void reply(mbedtls_net_context& c, const std::string& xml) {
+        std::vector<uint8_t> pkt(16 + xml.size());
+        uint32_t v[4] = {(uint32_t)pkt.size(), 1, 8, 1};
+        for (int i = 0; i < 4; i++)
+            for (int b = 0; b < 4; b++) pkt[i * 4 + b] = (uint8_t)(v[i] >> (8 * b));
+        memcpy(&pkt[16], xml.data(), xml.size());
+        mbedtls_net_send(&c, pkt.data(), pkt.size());
+    }
+    void run() {
+        while (running) {
+            if (mbedtls_net_poll(&listen, MBEDTLS_NET_POLL_READ, 100) <= 0) continue;
+            mbedtls_net_context c;
+            mbedtls_net_init(&c);
+            if (mbedtls_net_accept(&listen, &c, nullptr, 0, nullptr)) continue;
+            uint8_t h[16];
+            size_t got = 0;
+            while (got < 16) {
+                int rc = mbedtls_net_recv_timeout(&c, h + got, 16 - got, 2000);
+                if (rc <= 0) break;
+                got += rc;
+            }
+            if (got < 16) { mbedtls_net_free(&c); continue; }
+            std::string body(rd32(h) - 16, '\0');
+            size_t b = 0;
+            while (b < body.size()) {
+                int rc = mbedtls_net_recv_timeout(&c, (uint8_t*)&body[b], body.size() - b, 2000);
+                if (rc <= 0) break;
+                b += rc;
+            }
+            std::string type;
+            usbmux::plistString(body, "MessageType", type);
+            if (type == "ListDevices") {
+                std::string devs = attached ? "<dict><key>DeviceID</key><integer>7</integer><key>MessageType</key><string>Attached</string>"
+                                              "<key>Properties</key><dict><key>ConnectionSpeed</key><integer>480000000</integer>"
+                                              "<key>ConnectionType</key><string>USB</string><key>DeviceID</key><integer>7</integer>"
+                                              "<key>SerialNumber</key><string>00008140-TEST</string></dict></dict>"
+                                            : "";
+                reply(c, "<plist version=\"1.0\"><dict><key>DeviceList</key><array>" + devs + "</array></dict></plist>");
+                mbedtls_net_free(&c);
+            } else if (type == "Connect") {
+                int64_t dev = 0, pn = 0;
+                usbmux::plistInt(body, "DeviceID", dev);
+                usbmux::plistInt(body, "PortNumber", pn);
+                bool ok = attached && dev == 7 && pn == ((47901 & 0xff) << 8 | 47901 >> 8);
+                if (!ok) badPorts++;
+                reply(c, "<plist version=\"1.0\"><dict><key>MessageType</key><string>Result</string><key>Number</key><integer>" +
+                             std::string(ok ? "0" : "3") + "</integer></dict></plist>");
+                if (!ok) { mbedtls_net_free(&c); continue; }
+                connects++;
+                std::lock_guard<std::mutex> lk(mu);
+                tunnels.push_back(c.fd);  // ownership moves to the test
+                cv.notify_all();
+            } else {
+                mbedtls_net_free(&c);
+            }
+        }
+    }
+    int takeTunnel(int ms) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!cv.wait_for(lk, std::chrono::milliseconds(ms), [this] { return !tunnels.empty(); })) return -1;
+        int fd = tunnels.front();
+        tunnels.pop_front();
+        return fd;
+    }
+};
 
 // ---------------------------------------------------------------- integration tests
 static void integrationTests() {
+    FakeUsbmuxd usbd;
+    setenv("ORION_USBMUXD", ("127.0.0.1:" + std::to_string(usbd.port)).c_str(), 1);
     fs::path home = fs::temp_directory_path() / ("orion-it-" + std::to_string(getpid()));
     fs::remove_all(home);
     PosixPlatform plat(home, /*autoApprove=*/true);
@@ -418,6 +534,28 @@ static void integrationTests() {
         CHECK(ctl.call({{"t", "clipboard.set"}}, Bytes())["t"] == "ok");  // empty clears
     }
     {
+        std::cout << "[it] USB cable tunnel (fake Apple Mobile Device Service)\n";
+        CHECK(ctl.call({{"t", "net.status"}})["usb"]["attached"] == false);
+        usbd.attached = true;
+        int fd = usbd.takeTunnel(6000);  // the agent dials the iPhone app's port over the cable
+        CHECK(fd >= 0 && usbd.badPorts == 0);
+        if (fd >= 0) {
+            TestClient cable(0, fp, &phone, 0, fd);  // same pinned TLS, end to end through the tunnel
+            CHECK(cable.ok);
+            json hh = cable.hello("files");
+            CHECK(hh["t"] == "hello.ok");
+            CHECK(cable.call({{"t", "ping"}})["t"] == "pong");
+            for (int i = 0; i < 40 && !ctl.call({{"t", "net.status"}})["usb"]["ready"].get<bool>(); i++)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            json us = ctl.call({{"t", "net.status"}})["usb"];
+            CHECK(us["attached"] == true && us["ready"] == true && us["speedMbps"] == 480 && us["serial"] == "00008140-TEST");
+            CHECK(usbd.connects >= 2);  // a spare tunnel is kept ready for the next connection
+        }
+        TestClient strangerCable(0, fp, &stranger, 0, usbd.takeTunnel(3000));  // cable doesn't bypass pairing
+        CHECK(!strangerCable.ok || strangerCable.call({{"t", "hello"}, {"v", 1}})["t"] != "hello.ok");
+        usbd.attached = false;
+    }
+    {
         // Parallel route probes open several control connections: each keeps a valid epoch.
         TestClient probe(port, fp, &phone);
         probe.hello();
@@ -514,7 +652,7 @@ static void integrationTests() {
                       {"sha256", std::string(64, 'a')}})["code"] == "no_space");
 
     std::cout << "[it] upload resume after connection loss\n";
-    Bytes video = randomData(7 * 1024 * 1024 + 5, 7);
+    Bytes video = randomData(7 * kChunkSize + 5, 7);
     std::string videoSha = toHex(crypto::sha256(video));
     {
         TestClient c1(port, fp, &phone);
@@ -560,7 +698,7 @@ static void integrationTests() {
 
     std::cout << "[it] bounded memory on a large upload\n";
     {
-        size_t mb = getenv("ORION_BIG_TEST_MB") ? std::stoul(getenv("ORION_BIG_TEST_MB")) : 512;
+        size_t mb = (getenv("ORION_BIG_TEST_MB") ? std::stoul(getenv("ORION_BIG_TEST_MB")) : 512) / (kChunkSize >> 20);  // chunks
         TestClient c(port, fp, &phone);
         c.hello("files");
         long rss0 = rssKb();
@@ -581,7 +719,7 @@ static void integrationTests() {
 #if !defined(__SANITIZE_ADDRESS__)
         CHECK(rss1 - rss0 < 64 * 1024);  // < 64 MB growth for a multi-hundred-MB transfer
 #endif
-        std::cout << "    " << mb << " MiB over loopback TLS in " << secs << " s (" << (mb / secs) << " MiB/s), RSS delta "
+        std::cout << "    " << mb * (kChunkSize >> 20) << " MiB over loopback TLS in " << secs << " s (" << (mb * (kChunkSize >> 20) / secs) << " MiB/s), RSS delta "
                   << (rss1 - rss0) / 1024 << " MiB\n";
         fs::remove(home / "files" / "downloads" / "big.bin");
     }

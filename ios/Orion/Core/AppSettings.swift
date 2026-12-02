@@ -76,6 +76,8 @@ final class AppSettings {
     var adaptiveQuality: Bool { didSet { d.set(adaptiveQuality, forKey: "adaptiveQuality") } }
     /// Small live stats overlay on the stream (latency, fps, bitrate, loss, Wi-Fi band).
     var showStats: Bool { didSet { d.set(showStats, forKey: "showStats") } }
+    /// Turbo transfer: pause the desktop picture while files are moving so they get the whole link.
+    var turboTransfers: Bool { didSet { d.set(turboTransfers, forKey: "turboTransfers") } }
     var audioOutput: AudioOutput { didSet { d.set(audioOutput.rawValue, forKey: "audioOut") } }
     var audioQuality: AudioQuality { didSet { d.set(audioQuality.rawValue, forKey: "audioQ") } }
     var pointerSpeed: Double { didSet { d.set(pointerSpeed, forKey: "pointerSpeed") } }
@@ -89,7 +91,8 @@ final class AppSettings {
                               "resolution": StreamResolution.p1080.rawValue, "fps": 60, "bitrate": 0, "hevc": true,
                               "audioOut": AudioOutput.iphone.rawValue, "audioQ": AudioQuality.high.rawValue,
                               "pointerSpeed": 1.0, "tapToClick": true, "haptics": true, "gestureHelp": true,
-                              "reconnectManual": false, "adaptiveQuality": true, "showStats": false])
+                              "reconnectManual": false, "adaptiveQuality": true, "showStats": false,
+                              "turboTransfers": true])
         autoConnect = d.bool(forKey: "autoConnect")
         routePreference = RoutePreference(rawValue: d.string(forKey: "route") ?? "") ?? .lanFirst
         offlineFallback = d.bool(forKey: "offlineFallback")
@@ -99,6 +102,7 @@ final class AppSettings {
         preferHEVC = d.bool(forKey: "hevc")
         adaptiveQuality = d.bool(forKey: "adaptiveQuality")
         showStats = d.bool(forKey: "showStats")
+        turboTransfers = d.bool(forKey: "turboTransfers")
         audioOutput = AudioOutput(rawValue: d.string(forKey: "audioOut") ?? "") ?? .iphone
         audioQuality = AudioQuality(rawValue: d.string(forKey: "audioQ") ?? "") ?? .high
         pointerSpeed = d.double(forKey: "pointerSpeed")

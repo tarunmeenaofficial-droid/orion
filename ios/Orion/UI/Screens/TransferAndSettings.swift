@@ -5,10 +5,40 @@ import UniformTypeIdentifiers
 
 // MARK: - File transfer
 
+/// USB cable state at the top of Transfer: plugged in = transfers use the cable.
+struct CableBanner: View {
+    @Environment(SessionModel.self) private var session
+    private var cable: CableStatus { CableStatus.shared }
+
+    private var detail: String {
+        guard cable.available else { return "Plug the iPhone into the PC for the fastest transfers. Without it, they use Wi-Fi." }
+        let speed = cable.speedText
+        return speed.isEmpty ? "Transfers go through the cable at full speed." : "Transfers go through the cable at full speed (\(speed))."
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: cable.available ? "cable.connector" : "cable.connector.slash")
+                .font(.title2)
+                .foregroundStyle(cable.available ? Color.green : Theme.muted)
+                .frame(width: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(cable.available ? "USB cable connected" : "Cable not connected").font(.headline)
+                Text(detail).font(.caption).foregroundStyle(Theme.muted)
+                if cable.available && cable.linkMbps > 0 && cable.linkMbps < 1000 {
+                    Text("Tip: a USB 3 (10 Gbit/s) cable and port make this up to 10× faster.")
+                        .font(.caption2).foregroundStyle(Theme.muted)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .task(id: cable.available) { if cable.available { await session.refreshNetInfo() } }
+    }
+}
+
 struct TransferView: View {
     @Environment(SessionModel.self) private var session
-    @State private var videoItems: [PhotosPickerItem] = []
-    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var picking: LibraryPicker.Kind?
     @State private var showFiles = false
     @State private var showBrowser = false
     @State private var deleting = false
@@ -19,12 +49,17 @@ struct TransferView: View {
     var body: some View {
         List {
             Section {
-                PhotosPicker(selection: $videoItems, matching: .videos, preferredItemEncoding: .current, photoLibrary: .shared()) {
-                    SendRow(title: "Send videos", folder: "iPhone Videos", icon: "video.fill")
+                CableBanner()
+                if transfers.preparing > 0 {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Finding the originals of \(transfers.preparing) items…").font(.subheadline).foregroundStyle(Theme.muted)
+                    }
                 }
-                PhotosPicker(selection: $photoItems, matching: .images, preferredItemEncoding: .current, photoLibrary: .shared()) {
-                    SendRow(title: "Send photos", folder: "iPhone Images", icon: "photo.fill")
-                }
+            }
+            Section {
+                Button { picking = .videos } label: { SendRow(title: "Send videos", folder: "iPhone Videos", icon: "video.fill") }
+                Button { picking = .photos } label: { SendRow(title: "Send photos", folder: "iPhone Images", icon: "photo.fill") }
                 Button { showFiles = true } label: { SendRow(title: "Send files", folder: "iPhone Files", icon: "doc.fill") }
                 Menu {
                     ForEach([TransferManager.Category.videos, .images, .files], id: \.rawValue) { c in
@@ -51,6 +86,13 @@ struct TransferView: View {
                     .font(.footnote)
                     .padding(.vertical, 4)
                 } label: { Label("What \"original\" means", systemImage: "info.circle") }
+            }
+            Section {
+                Toggle(isOn: Binding(get: { AppSettings.shared.turboTransfers }, set: { AppSettings.shared.turboTransfers = $0 })) {
+                    Label("Turbo transfer", systemImage: "bolt.horizontal.circle")
+                }
+            } footer: {
+                Text("While files move, the desktop picture pauses so they get the whole connection, and comes back by itself when they're done. Off: you keep the picture, transfers share the link (slower).")
             }
             Section {
                 Button { showBrowser = true } label: { Label("Receive from PC", systemImage: "square.and.arrow.down") }
@@ -90,8 +132,14 @@ struct TransferView: View {
             }
         }
         .navigationTitle("File transfer")
-        .onChange(of: videoItems) { _, items in queue(items) { videoItems = [] } }
-        .onChange(of: photoItems) { _, items in queue(items) { photoItems = [] } }
+        .sheet(item: $picking) { kind in
+            NavigationStack {
+                LibraryPicker(kind: kind) { ids in
+                    transfers.enqueueAssets(ids)
+                    message = nil
+                }
+            }
+        }
         .sheet(isPresented: $showFiles) {
             DocumentPicker { urls in transfers.enqueueFiles(urls, scoped: true) }
         }
@@ -99,25 +147,6 @@ struct TransferView: View {
         .alert("File transfer", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(message ?? "") }
-    }
-
-    private func queue(_ items: [PhotosPickerItem], reset: () -> Void) {
-        let ids = items.compactMap(\.itemIdentifier)
-        guard !items.isEmpty else { return }
-        reset()
-        guard !ids.isEmpty else {
-            message = "Couldn't read the selection. Allow Orion to access Photos in iPhone Settings › Orion › Photos."
-            return
-        }
-        Task {
-            // Reading originals needs library access (asked the first time it's used).
-            let st = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-            if st == .authorized || st == .limited {
-                transfers.enqueueAssets(ids)
-            } else {
-                message = "Orion needs access to Photos to send originals. iPhone Settings › Orion › Photos › Full Access."
-            }
-        }
     }
 
     private func reveal(dest: String, name: String?) {
@@ -230,7 +259,7 @@ struct TransferRow: View {
             let pct = Int((item.progress * 100).rounded(.down))
             let speed = item.bytesPerSecond > 0 ? " · " + f.string(fromByteCount: Int64(item.bytesPerSecond)) + "/s" : ""
             let eta = item.eta.map { " · \(TransferRow.duration($0)) left" } ?? ""
-            return "\(pct)% · \(f.string(fromByteCount: item.transferred)) of \(size)\(speed)\(eta)"
+            return "\(pct)% · \(f.string(fromByteCount: item.transferred)) of \(size)\(speed)\(eta)\(item.viaCable ? " · cable" : "")"
         case .paused: return "Paused · \(f.string(fromByteCount: item.transferred)) of \(size)"
         case .verifying: return "Verifying on the PC (SHA-256, then re-read from disk)…"
         case .done:
@@ -351,12 +380,12 @@ struct RemoteBrowser: View {
         loading = true
         error = nil
         defer { loading = false }
-        guard let host = session.host, let route = session.route else {
+        guard let host = session.host else {
             error = "Not connected."
             return
         }
         do {
-            let c = try await AgentClient.connect(host: route.ip, port: host.agentPort, fingerprint: host.agentFingerprint, role: .files)
+            let (c, _) = try await TransferManager.filesConnection(host, cable: CableStatus.shared.available)
             defer { c.close() }
             let r = try await c.call("file.list", ["dir": dir, "path": path])
             entries = (r["entries"] as? [[String: Any]] ?? []).sorted {

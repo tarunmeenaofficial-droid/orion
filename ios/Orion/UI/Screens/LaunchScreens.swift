@@ -142,9 +142,25 @@ private struct DeviceCard: View {
                 Label("Open desktop", systemImage: "desktopcomputer").font(.headline).frame(maxWidth: .infinity).frame(height: 50)
             }
             .buttonStyle(.borderedProminent)
+            if isCurrent || session.host == nil { CableTransferButton() }
         }
         .padding(Theme.padding)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+    }
+}
+
+/// "Cable transfer" button: shown whenever the iPhone is plugged into the PC, even with no Wi-Fi.
+struct CableTransferButton: View {
+    @State private var show = false
+    var body: some View {
+        if CableStatus.shared.available {
+            Button { show = true } label: {
+                Label("Cable transfer", systemImage: "cable.connector").font(.headline).frame(maxWidth: .infinity).frame(height: 48)
+            }
+            .buttonStyle(.bordered)
+            .tint(.green)
+            .sheet(isPresented: $show) { NavigationStack { TransferView() } }
+        }
     }
 }
 
@@ -185,6 +201,7 @@ struct OfflineView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
+                CableTransferButton()
                 Button { showSettings = true } label: {
                     Label("Connection settings", systemImage: "gearshape").frame(maxWidth: .infinity).frame(height: 48)
                 }

@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import Observation
@@ -52,6 +53,7 @@ final class TransferManager {
         var transferred: Int64 = 0
         var status: Status = .queued
         var bytesPerSecond: Double = 0
+        var viaCable = false        // moving over the USB cable (no speed cap, Wi-Fi untouched)
         var resultPath: String?
         var verified = false
         var sha256: String?
@@ -85,6 +87,8 @@ final class TransferManager {
     }
 
     var items: [Item] = []
+    /// A file is moving right now (not just queued or waiting for a retry).
+    var isBusy: Bool { items.contains { [.sending, .receiving, .verifying, .hashing].contains($0.status) } }
     let history = TransferHistory()
     private var worker: Task<Void, Never>?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -133,10 +137,54 @@ final class TransferManager {
     /// picture (same name, .MOV); an edited photo sends the untouched original plus the edit as
     /// "(edited)". Videos → Downloads\iPhone Videos, photos → Downloads\iPhone Images.
     func enqueueAssets(_ identifiers: [String]) {
-        let assets = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        guard !identifiers.isEmpty else { return }
+        // Looking up thousands of originals ("Select All") takes a while: do it off the main thread
+        // so the app never freezes, then add them to the queue in one go.
+        preparing += identifiers.count
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let found = Self.originals(for: identifiers)
+            await MainActor.run {
+                guard let self else { return }
+                for o in found {
+                    let it = Item(tid: Self.newTid(), direction: .toPC, name: o.name, size: o.size)
+                    it.dest = o.category.rawValue
+                    it.resource = o.resource
+                    it.assetId = o.assetId
+                    it.createdMs = o.created
+                    it.modifiedMs = o.modified
+                    self.items.append(it)
+                }
+                self.preparing -= identifiers.count
+                Log.info("transfer: queued \(found.count) originals from \(identifiers.count) library items")
+                self.kick()
+            }
+        }
+    }
+
+    /// Library items being looked up before they appear in the queue (Select All on a big library).
+    var preparing = 0
+
+    private struct Original: @unchecked Sendable {
+        let resource: PHAssetResource
+        let name: String
+        let size: Int64
+        let assetId: String
+        let created: Int64
+        let modified: Int64
+        let category: Category
+    }
+
+    /// The original resources of the given assets, oldest first: the photo or video as stored, Live
+    /// Photo video parts, and an edited version (if any) kept apart as "(edited)".
+    nonisolated private static func originals(for identifiers: [String]) -> [Original] {
+        func ms(_ d: Date?) -> Int64 { d.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } ?? 0 }
+        let opts = PHFetchOptions()
+        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: opts)
+        var out: [Original] = []
         assets.enumerateObjects { asset, _, _ in
             let category: Category = asset.mediaType == .video ? .videos : .images
-            let taken = Self.ms(asset.creationDate)
+            let taken = ms(asset.creationDate)
             for r in PHAssetResource.assetResources(for: asset) {
                 var name = r.originalFilename
                 var modified = taken
@@ -146,20 +194,37 @@ final class TransferManager {
                 case .fullSizePhoto, .fullSizeVideo:  // the user's edit, kept apart from the untouched original
                     let n = r.originalFilename as NSString
                     name = "\(n.deletingPathExtension) (edited).\(n.pathExtension)"
-                    modified = Self.ms(asset.modificationDate) == 0 ? taken : Self.ms(asset.modificationDate)
+                    modified = ms(asset.modificationDate) == 0 ? taken : ms(asset.modificationDate)
                 default:
                     continue
                 }
-                let it = Item(tid: Self.newTid(), direction: .toPC, name: name, size: Self.resourceSize(r) ?? 0)
-                it.dest = category.rawValue
-                it.resource = r
-                it.assetId = asset.localIdentifier
-                it.createdMs = taken
-                it.modifiedMs = modified
-                self.items.append(it)
+                out.append(Original(resource: r, name: name, size: resourceSize(r) ?? 0, assetId: asset.localIdentifier,
+                                    created: taken, modified: modified, category: category))
             }
         }
-        kick()
+        return out
+    }
+
+    /// Videos: the library's own file for the original, when it's provably the same bytes (same file
+    /// name and size as the original resource) and already on the iPhone. Otherwise nil, and the
+    /// resource is streamed through Photos (e.g. iCloud-only videos, slo-mo compositions).
+    nonisolated static func directOriginalURL(assetId: String, resource: PHAssetResource, size: Int64) async -> URL? {
+        guard resource.type == .video,
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else { return nil }
+        let o = PHVideoRequestOptions()
+        o.version = .original
+        o.deliveryMode = .highQualityFormat
+        o.isNetworkAccessAllowed = false
+        let url: URL? = await withCheckedContinuation { cont in
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: o) { av, _, _ in
+                cont.resume(returning: (av as? AVURLAsset)?.url)
+            }
+        }
+        guard let url, url.isFileURL,
+              url.lastPathComponent.caseInsensitiveCompare(resource.originalFilename) == .orderedSame,
+              let s = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(s) == size,
+              FileManager.default.isReadableFile(atPath: url.path) else { return nil }
+        return url
     }
 
     /// Size of an original as recorded by Photos (also for originals that are only in iCloud).
@@ -251,8 +316,14 @@ final class TransferManager {
 
     /// Opens the folder on the PC's screen (Explorer), with the file selected when given.
     func revealOnPC(dest: String, name: String?) async throws {
-        guard let agent = SessionModel.shared.agent else { throw AgentError.closed }
-        _ = try await agent.call("file.reveal", ["dir": dest, "path": name ?? ""])
+        if let agent = SessionModel.shared.agent {
+            _ = try await agent.call("file.reveal", ["dir": dest, "path": name ?? ""])
+            return
+        }
+        guard let host = SessionModel.shared.host else { throw AgentError.closed }
+        let (c, _) = try await Self.filesConnection(host, cable: CableStatus.shared.available)  // cable-only use
+        defer { c.close() }
+        _ = try await c.call("file.reveal", ["dir": dest, "path": name ?? ""])
     }
 
     private static func newTid() -> String { "tid-" + UUID().uuidString.lowercased() }
@@ -284,7 +355,13 @@ final class TransferManager {
     }
 
     private func runQueue() async {
+        // One files connection is reused for a whole batch of uploads (thousands of photos would
+        // otherwise pay a TLS handshake each); it's reopened after an error or when the cable comes/goes.
+        var link: AgentClient?
+        var linkCable = false
+        var linkRequested = false  // cable was wanted when it was opened (it may have fallen back to Wi-Fi)
         defer {
+            link?.close()
             worker = nil
             endBackgroundTask()
         }
@@ -292,22 +369,41 @@ final class TransferManager {
             let now = Date()
             guard let it = items.first(where: { $0.status == .queued && ($0.retryAt ?? now) <= now }) else {
                 // Only items waiting for an automatic retry left: wait for the next one.
-                guard items.contains(where: { $0.status == .queued }) else { return }
+                guard items.contains(where: { $0.status == .queued }) else {
+                    await SessionModel.shared.transferFinished()  // turbo transfer: picture comes back
+                    return
+                }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 continue
             }
             it.retryAt = nil
             it.note = nil
-            guard let host = SessionModel.shared.host, let route = SessionModel.shared.route else {
-                scheduleRetry(it, AgentError(code: "closed", message: "Not connected to the PC."))
+            await SessionModel.shared.transferStarted()  // turbo transfer: pause the picture first
+            guard it.status == .queued else { continue }  // cancelled/paused while the picture was pausing
+            let cable = CableStatus.shared.available
+            guard let host = SessionModel.shared.host, cable || SessionModel.shared.route != nil else {
+                scheduleRetry(it, AgentError(code: "closed", message: "Not connected to the PC. Plug in the cable or connect over Wi-Fi."))
                 continue
             }
             do {
-                let client = try await AgentClient.connect(host: route.ip, port: host.agentPort, fingerprint: host.agentFingerprint,
-                                                           role: .files, timeout: 6)
-                defer { client.close() }
-                if it.direction == .toPC { try await upload(it, client) } else { try await download(it, client) }
+                if it.direction == .toPC {
+                    if let l = link, !l.isClosed, linkRequested == cable {
+                        it.viaCable = linkCable
+                    } else {
+                        link?.close()
+                        link = try await openFilesConnection(host, cable: cable, it)
+                        linkCable = it.viaCable
+                        linkRequested = cable
+                    }
+                    try await upload(it, link!)
+                } else {
+                    let client = try await openFilesConnection(host, cable: cable, it)
+                    defer { client.close() }
+                    try await download(it, client)
+                }
             } catch {
+                link?.close()
+                link = nil
                 if it.status != .paused && it.status != .cancelled {
                     if Self.retryable(error) && it.autoRetries < 6 { scheduleRetry(it, error) } else {
                         it.status = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
@@ -339,13 +435,42 @@ final class TransferManager {
     }
 
     /// While a desktop stream is running, cap bulk throughput so input, audio and video stay smooth.
+    /// The files connection: through the USB cable when it's plugged in (fastest, doesn't touch
+    /// Wi-Fi), else over the session's route. Same pinned TLS either way.
+    private func openFilesConnection(_ host: SavedHost, cable: Bool, _ it: Item) async throws -> AgentClient {
+        let (c, viaCable) = try await Self.filesConnection(host, cable: cable)
+        it.viaCable = viaCable
+        return c
+    }
+
+    /// A dedicated files connection to the PC (cable first, then the session's Wi-Fi route).
+    static func filesConnection(_ host: SavedHost, cable: Bool) async throws -> (AgentClient, Bool) {
+        if cable {
+            do {
+                let c = try await AgentClient.connect(host: "127.0.0.1", port: Int(CableLink.localPort), fingerprint: host.agentFingerprint,
+                                                      role: .files, timeout: 6)
+                return (c, true)
+            } catch {
+                Log.warn("transfer: cable connection failed (\(error.localizedDescription)); using Wi-Fi")
+            }
+        }
+        guard let route = SessionModel.shared.route else {
+            throw AgentError(code: "closed", message: "Not connected to the PC. Plug in the cable or connect over Wi-Fi.")
+        }
+        let c = try await AgentClient.connect(host: route.ip, port: host.agentPort, fingerprint: host.agentFingerprint, role: .files, timeout: 6)
+        return (c, false)
+    }
+
     private var paceBytesPerSecond: Double? {
-        SessionModel.shared.state == .streaming ? (SessionModel.shared.route?.kind == .internet ? 2_000_000 : 25_000_000) : nil
+        // No limit when the picture is paused for the transfer (turbo) or no stream is running.
+        SessionModel.shared.state == .streaming && !SessionModel.shared.transferBoost
+            ? (SessionModel.shared.route?.kind == .internet ? 2_000_000 : 25_000_000) : nil
     }
 
     private enum Outcome: @unchecked Sendable { case done(sha: String, reply: [String: Any]), paused(Int64), cancelled }
 
     private func upload(_ it: Item, _ c: AgentClient) async throws {
+        let chunkBytes = it.viaCable ? 4 << 20 : 1 << 20  // bigger chunks on the cable: fewer round trips
         // Where the bytes come from.
         if it.resource != nil, Self.resourceSize(it.resource!) == nil, it.localURL == nil, let r = it.resource {
             it.status = .hashing
@@ -357,12 +482,19 @@ final class TransferManager {
         if let url = it.localURL {
             let scoped = it.securityScoped
             size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            makeReader = { try FileByteReader(url: url, securityScoped: scoped) }
+            makeReader = { try FileByteReader(url: url, securityScoped: scoped, readSize: chunkBytes) }
         } else if let r = it.resource, let s = Self.resourceSize(r) {
             size = s
             let item = it
-            makeReader = {
-                PhotoResourceReader(resource: r) { p in Task { @MainActor in item.prepProgress = p < 1 ? p : nil } }
+            if let id = it.assetId, let url = await Self.directOriginalURL(assetId: id, resource: r, size: s) {
+                // The library's own file, read straight from storage: same bytes, much faster than
+                // streaming it through Photos.
+                makeReader = { try FileByteReader(url: url, securityScoped: false, readSize: chunkBytes) }
+                Log.info("transfer: \(it.name) read directly from the library file")
+            } else {
+                makeReader = {
+                    PhotoResourceReader(resource: r) { p in Task { @MainActor in item.prepProgress = p < 1 ? p : nil } }
+                }
             }
         } else {
             throw AgentError(code: "invalid", message: "Nothing to send.")
@@ -378,7 +510,7 @@ final class TransferManager {
         it.status = .sending
         let tid = it.tid
         let flags = it.flags
-        let pace = paceBytesPerSecond
+        let pace = it.viaCable ? nil : paceBytesPerSecond  // the cable has its own bandwidth
         let item = it
 
         // Read, hash and send off the main thread; the reader blocks while waiting for Photos/iCloud.
@@ -390,7 +522,10 @@ final class TransferManager {
             var eof = false
             func next(_ maxBytes: Int) throws -> Data? {
                 while buffer.count < maxBytes && !eof {
-                    if let d = try reader.read() { buffer.append(d) } else { eof = true }
+                    if let d = try reader.read() {
+                        if buffer.isEmpty && d.count == maxBytes { return d }  // common case: no copy
+                        buffer.append(d)
+                    } else { eof = true }
                 }
                 if buffer.isEmpty { return nil }
                 let n = min(buffer.count, maxBytes)
@@ -414,10 +549,10 @@ final class TransferManager {
                     return .cancelled
                 }
                 if flags.pause { return .paused(pos) }  // the PC keeps the partial file for resume
-                guard let chunk = try next(1 << 20) else { break }
+                guard let chunk = try next(chunkBytes) else { break }
                 if pos + Int64(chunk.count) > size { throw AgentError(code: "invalid", message: "The file changed while sending.") }
-                hasher.update(data: chunk)
                 try await c.send("file.chunk", ["tid": tid, "offset": pos], body: chunk)
+                hasher.update(data: chunk)  // hashed while the previous chunk is still on the wire
                 pos += Int64(chunk.count)
                 let el = Date().timeIntervalSince(t0)
                 if Date().timeIntervalSince(lastUI) > 0.2 || pos == size {
@@ -482,7 +617,7 @@ final class TransferManager {
             c.onClose = { err in cont.finish(throwing: err ?? AgentError.closed) }
         }
         let start = try await c.call("file.get", ["dir": it.remoteDir, "path": it.remotePath, "tid": it.tid, "offset": have,
-                                                  "maxBps": paceBytesPerSecond.map { Int64($0) } ?? 0])
+                                                  "maxBps": (it.viaCable ? nil : paceBytesPerSecond).map { Int64($0) } ?? 0])
         it.size = (start["size"] as? NSNumber)?.int64Value ?? it.size
         let t0 = Date()
         var got = have

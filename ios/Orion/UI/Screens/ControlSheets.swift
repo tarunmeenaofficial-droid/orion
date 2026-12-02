@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SheetRouter: View {
+    @Environment(SessionModel.self) private var session
     let kind: SheetKind
     var body: some View {
         NavigationStack {
@@ -19,6 +20,9 @@ struct SheetRouter: View {
             .scrollContentBackground(.hidden)
             .background(Theme.background)
         }
+        // File transfer is easier upright: turn to portrait while it's open, back after.
+        .onAppear { if kind == .transfer { Orientation.request(.portrait) } }
+        .onDisappear { if kind == .transfer && session.screen == .viewer && session.controlMode == .touch { Orientation.request(.landscape) } }
     }
 }
 
@@ -292,7 +296,6 @@ struct PrivacyView: View {
     @Environment(SessionModel.self) private var session
     @State private var busy = false
     @State private var error: String?
-    @AppStorage("privacyMethod") private var method = "auto"
 
     var body: some View {
         List {
@@ -301,20 +304,11 @@ struct PrivacyView: View {
                     Label("Privacy mode", systemImage: "eye.slash")
                 }
                 .disabled(busy || !session.privacy.supported)
-                Picker("Laptop screen", selection: Binding(get: { method }, set: { m in
-                    method = m
-                    if session.privacy.active { toggle(true) }  // switch method right away
-                })) {
-                    Text("Automatic").tag("auto")
-                    if session.privacy.canTurnOff { Text("Turn off").tag("off") }
-                    if session.privacy.canBlack { Text("Black screen").tag("black") }
-                }
-                .disabled(busy)
             } footer: {
-                Text("The laptop shows nothing while your iPhone keeps the live desktop, mouse, keyboard and sound. \"Turn off\" switches the laptop panel off (uses Orion's virtual display); \"Black screen\" keeps the panel on but black at lowest brightness and is invisible to the stream, with no display switching. Automatic picks Turn off when available. Restores itself if this iPhone disconnects for 20 s, if Orion closes, or with Ctrl+Alt+Shift+F12 on the PC.")
+                Text("The laptop screen goes black at its lowest brightness while your iPhone keeps the live desktop, mouse, keyboard and sound (the black layer is invisible to the stream). No display switching. Restores itself if this iPhone disconnects for 20 s, if Orion closes, or with Ctrl+Alt+Shift+F12 on the PC.")
             }
             Section {
-                LabeledContent("Laptop display", value: session.privacy.active ? (session.privacy.method == "black" ? "Black (hidden)" : "Off") : "On")
+                LabeledContent("Laptop display", value: session.privacy.active ? "Black (hidden from the stream)" : "On")
                 LabeledContent("Remote stream") {
                     HStack(spacing: 6) {
                         Circle().fill(session.state == .streaming ? Theme.green : Theme.muted).frame(width: 8, height: 8)
@@ -337,7 +331,7 @@ struct PrivacyView: View {
     private func toggle(_ on: Bool) {
         busy = true
         Task {
-            do { try await session.setPrivacy(on, method: method) } catch { self.error = error.localizedDescription }
+            do { try await session.setPrivacy(on, method: "black") } catch { self.error = error.localizedDescription }
             busy = false
         }
     }

@@ -15,7 +15,7 @@ target_compile_definitions(orion_mbedtls PUBLIC MBEDTLS_USER_CONFIG_FILE="orion_
 set(CORE ${ROOT}/windows/agent/src/core)
 add_library(orion_core STATIC
   ${CORE}/util.cpp ${CORE}/crypto.cpp ${CORE}/mbedtls_threading.cpp ${CORE}/frame.cpp ${CORE}/tls.cpp
-  ${CORE}/paths.cpp ${CORE}/transfer.cpp ${CORE}/agent.cpp
+  ${CORE}/paths.cpp ${CORE}/transfer.cpp ${CORE}/agent.cpp ${CORE}/usbmux.cpp
   ${ROOT}/windows/agent/src/posix/platform_posix.cpp)
 target_include_directories(orion_core PUBLIC ${ROOT}/third_party)
 target_link_libraries(orion_core PUBLIC orion_mbedtls pthread)

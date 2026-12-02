@@ -28,7 +28,7 @@ const std::vector<std::string>& destinationKeys();
 // Resolves a destination key using `base` for the user folders; `create` makes iPhone sub-folders.
 std::optional<fs::path> resolveDestination(const RootResolver& base, const std::string& key, bool create);
 
-constexpr size_t kChunkSize = 1024 * 1024;
+constexpr size_t kChunkSize = 4 * 1024 * 1024;  // max upload chunk (the iPhone sends 4 MiB over the cable, 1 MiB over Wi-Fi)
 constexpr const char* kPartialDirName = ".orion-partial";
 
 bool validTransferId(const std::string& tid);
