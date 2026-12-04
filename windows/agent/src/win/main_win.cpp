@@ -717,6 +717,24 @@ int handleCli(int argc, wchar_t** argv) {
         return dpapiSave(dataDir() / L"sunshine.dpapi", j.dump()) ? 0 : 1;
     }
     if (cmd == L"--version") return 0;
+    if (cmd == L"--self-test") {  // CI on real Windows: the CPU-accelerated SHA-256 (CNG) gives the right answers
+        using namespace orion;
+        auto hex = [](const Bytes& b) {
+            static const char* d = "0123456789abcdef";
+            std::string s;
+            for (auto c : b) { s += d[c >> 4]; s += d[c & 15]; }
+            return s;
+        };
+        Bytes abc{'a', 'b', 'c'};
+        bool ok = hex(crypto::sha256(abc)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
+                  hex(crypto::sha256(Bytes{})) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        Bytes big(5'000'003);
+        for (size_t i = 0; i < big.size(); i++) big[i] = (unsigned char)(i * 131 + 7);
+        crypto::Sha256 h;
+        for (size_t o = 0; o < big.size(); o += 999'983) h.update(big.data() + o, std::min<size_t>(999'983, big.size() - o));
+        ok = ok && h.finish() == crypto::sha256(big);
+        return ok ? 0 : 7;
+    }
     if (cmd == L"--install-vdd" && argc >= 3) {  // run by the installer (elevated): virtual display for privacy mode
         logSetFile(narrow((dataDir() / L"agent.log").wstring()));
         std::string msg;

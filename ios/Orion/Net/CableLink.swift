@@ -10,6 +10,13 @@ final class CableStatus {
     var available = false
     /// Negotiated USB speed reported by the PC (480 = USB 2, 5000/10000 = USB 3). 0 = unknown.
     var linkMbps = 0
+    /// What the PC reports about USB (over Wi-Fi), to explain why the cable isn't working:
+    /// nil = unknown; else whether Apple's USB service runs and whether it sees this iPhone.
+    var pcService: Bool?
+    var pcSeesPhone: Bool?
+    /// Applied update counter: cable updates arrive from a background queue and must not be
+    /// applied out of order (a stale "not connected" after "connected").
+    var seq = 0
 
     var speedText: String {
         switch linkMbps {
@@ -182,9 +189,25 @@ final class CableLink: @unchecked Sendable {
         publish()
     }
 
+    private var publishSeq = 0
+
+    /// Back in the foreground with no cable link: the listeners may have died while iOS had the
+    /// app suspended. Start them again so the PC can reconnect.
+    func refresh() {
+        q.async {
+            guard self.spares.isEmpty, self.partner.isEmpty else { return }
+            Log.info("cable: refreshing the USB listeners")
+            self.restartLocked()
+        }
+    }
+
     private func publish() {
         let avail = !spares.isEmpty || !partner.isEmpty
+        publishSeq += 1
+        let seq = publishSeq
         Task { @MainActor in
+            guard seq > CableStatus.shared.seq else { return }  // an older update arrived late
+            CableStatus.shared.seq = seq
             if CableStatus.shared.available != avail {
                 CableStatus.shared.available = avail
                 Log.info(avail ? "cable: PC connected over USB" : "cable: no USB link")

@@ -6,7 +6,7 @@ project(OrionAgent C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
-set(ORION_VERSION "2.0.0" CACHE STRING "Agent version")
+set(ORION_VERSION "2.0.1" CACHE STRING "Agent version")
 
 file(GLOB MBEDTLS_SRC ${ROOT}/third_party/mbedtls/library/*.c)
 add_library(orion_mbedtls STATIC ${MBEDTLS_SRC})

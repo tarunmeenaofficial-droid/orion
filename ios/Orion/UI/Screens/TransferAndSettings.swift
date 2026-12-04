@@ -11,7 +11,19 @@ struct CableBanner: View {
     private var cable: CableStatus { CableStatus.shared }
 
     private var detail: String {
-        guard cable.available else { return "Plug the iPhone into the PC for the fastest transfers. Without it, they use Wi-Fi." }
+        guard cable.available else {
+            // What the PC says (when it's reachable over Wi-Fi) tells what's wrong.
+            if cable.pcService == false {
+                return "The PC can't see iPhones over USB: open the Apple Devices app (or iTunes) on the PC once, or restart \"Apple Mobile Device Service\"."
+            }
+            if cable.pcSeesPhone == false {
+                return "The PC doesn't see this iPhone on USB. Unlock the iPhone, tap Trust if asked, and try another cable or port."
+            }
+            if cable.pcSeesPhone == true {
+                return "The PC sees the iPhone and is connecting… If this stays, close Orion on the iPhone (swipe up) and open it again."
+            }
+            return "Plug the iPhone into the PC for the fastest transfers. Without it, they use Wi-Fi."
+        }
         let speed = cable.speedText
         return speed.isEmpty ? "Transfers go through the cable at full speed." : "Transfers go through the cable at full speed (\(speed))."
     }
@@ -32,7 +44,7 @@ struct CableBanner: View {
             }
         }
         .padding(.vertical, 4)
-        .task(id: cable.available) { if cable.available { await session.refreshNetInfo() } }
+        .task(id: cable.available) { await session.refreshNetInfo() }
     }
 }
 
@@ -41,6 +53,7 @@ struct CableBanner: View {
 struct BatchProgressCard: View {
     @Environment(SessionModel.self) private var session
     var dark = false
+    @State private var confirmCancel = false
 
     var body: some View {
         let t = session.transfers
@@ -51,10 +64,20 @@ struct BatchProgressCard: View {
                     Text(title(b, t)).font(.headline)
                     Spacer()
                     Text("\(b.finished)/\(b.files) files").font(.caption.monospacedDigit()).foregroundStyle(muted)
+                    if b.active {
+                        Button { confirmCancel = true } label: {
+                            Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(muted)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cancel the rest of this transfer")
+                    }
                 }
                 if let problem = t.spaceProblem {
                     Text(problem).font(.caption).foregroundStyle(.orange)
-                    Button("Resume all") { t.resumeAll() }.buttonStyle(.bordered)
+                    HStack {
+                        Button("Resume all") { t.resumeAll() }.buttonStyle(.bordered)
+                        Button("Cancel these files", role: .destructive) { t.cancelRemaining() }.buttonStyle(.bordered)
+                    }
                 } else if let v = t.verifying {
                     ProgressView(value: Double(v.done), total: Double(max(v.total, 1))).tint(Color.green)
                     Text("Final check: each file on the PC compared with the iPhone's original (SHA-256)… \(v.done) of \(v.total)")
@@ -71,6 +94,12 @@ struct BatchProgressCard: View {
                 }
             }
             .padding(.vertical, 4)
+            .confirmationDialog("Cancel the rest of this transfer?", isPresented: $confirmCancel, titleVisibility: .visible) {
+                Button("Cancel \(t.remainingCount) files", role: .destructive) { t.cancelRemaining() }
+                Button("Keep sending", role: .cancel) {}
+            } message: {
+                Text("Files already sent stay on the PC. You can then send other videos.")
+            }
         }
     }
 

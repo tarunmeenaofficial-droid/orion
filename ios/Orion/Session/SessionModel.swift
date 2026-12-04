@@ -161,6 +161,7 @@ final class SessionModel {
             }
         case .active:
             CableLink.shared.start()
+            CableLink.shared.refresh()
             if speakerMode { setScreenDark(true) } else {
                 if !transferBoost { StreamEngine.shared.video.setPaused(false) }
                 restoreLeftoverBrightness()
@@ -1147,6 +1148,8 @@ final class SessionModel {
         netInfo = r
         if let u = r["usb"] as? [String: Any] {
             CableStatus.shared.linkMbps = (u["attached"] as? Bool ?? false) ? (u["speedMbps"] as? Int ?? 0) : 0
+            CableStatus.shared.pcService = u["service"] as? Bool
+            CableStatus.shared.pcSeesPhone = u["attached"] as? Bool
         }
         linkStats.band = bandText()
         if let pub = r["publicNetwork"] as? Bool, pub {

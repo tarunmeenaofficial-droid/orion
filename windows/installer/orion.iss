@@ -1,7 +1,7 @@
 ; Orion for Windows - installer (Inno Setup 6). Built by .github/workflows/windows.yml:
-;   ISCC.exe /DAppVersion=2.0.0 /DBuildDir=<folder with OrionAgent.exe> windows\installer\orion.iss
+;   ISCC.exe /DAppVersion=2.0.1 /DBuildDir=<folder with OrionAgent.exe> windows\installer\orion.iss
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.0.1"
 #endif
 #ifndef BuildDir
   #define BuildDir "..\..\build\agent\Release"

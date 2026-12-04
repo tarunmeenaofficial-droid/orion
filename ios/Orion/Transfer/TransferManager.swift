@@ -1242,6 +1242,30 @@ extension TransferManager {
         scheduleSave()
     }
 
+    /// Files of the batch still to send (waiting, moving or paused).
+    var remainingCount: Int {
+        items.filter { batchIDs.contains($0.id) && [.queued, .sending, .hashing, .paused].contains($0.status) }.count
+    }
+
+    /// Cancels everything not yet sent (e.g. the PC is full and you want to send other videos).
+    /// Files already sent stay on the PC; partial files are removed there.
+    func cancelRemaining() {
+        var n = 0
+        for it in items {
+            switch it.status {
+            case .queued, .paused, .sending, .hashing:
+                it.flags.cancel = true
+                if it.status == .queued || it.status == .paused { it.status = .cancelled }
+                n += 1
+            default: break
+            }
+        }
+        spaceProblem = nil
+        pausedForStream.removeAll()
+        Log.info("transfer: cancelled \(n) files not sent yet")
+        saveNow()
+    }
+
     /// Resumes everything paused or failed in the list (e.g. after freeing space on the PC).
     func resumeAll() {
         spaceProblem = nil
