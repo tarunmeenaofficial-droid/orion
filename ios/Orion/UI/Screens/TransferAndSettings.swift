@@ -142,6 +142,33 @@ struct AllTransfersView: View {
     }
 }
 
+/// Transfer opened from the hub: no stream is running, so files get the cable, Wi-Fi and the PC.
+struct TransferFocusView: View {
+    @Environment(SessionModel.self) private var session
+    var body: some View {
+        NavigationStack {
+            TransferView()
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { session.closeTransfer() } label: { Label("Hub", systemImage: "chevron.left") }
+                            .accessibilityLabel("Back to hub")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Label("Stream off · full focus", systemImage: "circle.fill")
+                            .labelStyle(.titleOnly)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.green)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(Theme.green.opacity(0.12), in: Capsule())
+                    }
+                }
+                .scrollContentBackground(.hidden)
+                .background(Theme.background)
+        }
+        .onAppear { Orientation.request(.portrait) }
+    }
+}
+
 struct TransferView: View {
     @Environment(SessionModel.self) private var session
     @State private var picking: LibraryPicker.Kind?

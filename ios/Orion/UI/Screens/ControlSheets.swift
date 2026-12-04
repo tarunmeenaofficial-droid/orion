@@ -15,6 +15,7 @@ struct SheetRouter: View {
                 case .privacy: PrivacyView()
                 case .settings: SettingsView(embedded: true)
                 case .help: GestureHelpView()
+                case .clipboard: ClipboardView()
                 }
             }
             .scrollContentBackground(.hidden)

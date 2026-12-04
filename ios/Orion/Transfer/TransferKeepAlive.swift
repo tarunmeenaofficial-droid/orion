@@ -42,6 +42,24 @@ final class TransferKeepAlive {
         Log.info("transfer: keep-alive on (continues with the screen locked)")
     }
 
+    /// The app is leaving the screen while files move. The desktop stream's audio setting doesn't mix
+    /// with other apps (opening Reels or YouTube would pause Orion and with it the transfer), so the
+    /// session is switched to mixable playback and the silent engine is made sure to run.
+    func secureForBackground() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            ownsSession = true
+        } catch {
+            Log.warn("transfer keep-alive: background audio session: \(error.localizedDescription)")
+        }
+        if let e = engine, e.isRunning { return }
+        engine?.stop()
+        engine = nil
+        if startEngine() { Log.info("transfer: keep-alive restarted for the background") }
+    }
+
     /// `streaming`: a desktop session started meanwhile; its audio keeps the session.
     func stop(streaming: Bool) {
         for o in observers { NotificationCenter.default.removeObserver(o) }

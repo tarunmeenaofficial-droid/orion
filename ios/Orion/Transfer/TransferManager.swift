@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import Photos
 import UIKit
+import UserNotifications
 
 /// Byte-exact file transfer with the Orion Agent over a dedicated mTLS connection (separate
 /// from control traffic). Nothing is reported as done before the SHA-256 computed on the iPhone
@@ -99,6 +100,8 @@ final class TransferManager {
     var items: [Item] = []
     /// A file is moving right now (not just queued or waiting for a retry).
     var isBusy: Bool { items.contains { [.sending, .receiving, .verifying, .hashing].contains($0.status) } }
+    /// A batch is being worked on (sending, waiting for the PC, or the final check).
+    var isRunning: Bool { worker != nil }
     let history = TransferHistory()
     private var worker: Task<Void, Never>?
     /// Items of the current batch (for the one big progress bar).
@@ -118,6 +121,9 @@ final class TransferManager {
     /// Wi-Fi to the PC failed while the cable works: use only the cable for a minute.
     @ObservationIgnored private var wifiFailedAt: Date?
     @ObservationIgnored private var saveScheduled = false
+    /// Items paused because a desktop stream was opened with "Pause transfer".
+    @ObservationIgnored private var pausedForStream = Set<UUID>()
+    @ObservationIgnored private var toldWaiting = false
 
     static var receivedFolder: URL {
         let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Received", isDirectory: true)
@@ -380,6 +386,7 @@ final class TransferManager {
     // MARK: Worker
 
     private func kick() {
+        Self.askNotificationPermission()
         let queued = items.filter { $0.status == .queued }.map(\.id)
         if worker == nil && verifying == nil {
             // A new batch starts when the queue was idle; anything added while it runs joins it.
@@ -903,7 +910,7 @@ extension TransferManager {
         defer { if scoped { src.url.stopAccessingSecurityScopedResource() } }
         // Our SHA-256: a separate sequential read of the same file while the blocks are flying.
         let url = src.url
-        let hashTask = Task.detached(priority: .userInitiated) { () throws -> String in try Self.sha256(of: url) }
+        let hashTask = Task.detached(priority: .userInitiated) { () throws -> String in try Self.sha256Cancellable(of: url) }
         defer { hashTask.cancel() }
 
         let flags = it.flags
@@ -949,7 +956,8 @@ extension TransferManager {
         blocks.reduce(Int64(0)) { $0 + min(Int64(block), size - Int64($1) * Int64(block)) }
     }
 
-    nonisolated static func sha256(of url: URL) throws -> String {
+    /// Like sha256(of:), but stops when the transfer is cancelled (runs beside the block pumps).
+    nonisolated static func sha256Cancellable(of url: URL) throws -> String {
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
         var h = SHA256()
@@ -1130,13 +1138,19 @@ extension TransferManager {
         it.note = "Waiting for the PC: plug in the cable or connect over Wi-Fi."
         let since = waitingSince ?? Date()
         waitingSince = since
-        return Date().timeIntervalSince(since) > 90
+        let giveUp = Date().timeIntervalSince(since) > 90
+        if giveUp && !toldWaiting {
+            toldWaiting = true
+            notify("Transfer is waiting for the PC", "Plug in the cable or connect to the same Wi-Fi. It continues by itself where it stopped.")
+        }
+        return giveUp
     }
 
     /// The cable or a desktop session just became available: continue an unfinished batch.
     func connectionAvailable() {
         guard worker == nil else { return }
         waitingSince = nil
+        toldWaiting = false
         if items.contains(where: { $0.status == .queued || ($0.pendingVerify && $0.status == .done) }) {
             Log.info("transfer: PC reachable again; continuing the batch")
             kick()
@@ -1222,6 +1236,7 @@ extension TransferManager {
                     "Free up space on the PC, then tap Resume all."
                 for it in rest { it.status = .paused }
                 Log.warn("transfer: not enough space on the PC (\(need) needed, \(free) free)")
+                notify("Not enough space on the PC", spaceProblem ?? "")
             }
         }
         scheduleSave()
@@ -1252,15 +1267,17 @@ extension TransferManager {
     /// each one starts immediately instead of waiting for Photos.
     func runPrefetcher() async {
         while lanesRunning {
+            // Fewer looked-up files while in the background: less memory, so iOS keeps Orion running.
+            let window = UIApplication.shared.applicationState == .background ? 2 : 8
             var ready = 0
             var next: Item?
             for it in items where it.status == .queued && !it.claimed {
                 if it.directChecked { ready += 1 } else if next == nil, it.assetId != nil, it.resource?.type == .video, it.localURL == nil {
                     next = it
                 }
-                if ready >= 8 { break }
+                if ready >= window { break }
             }
-            guard ready < 8, let it = next, let id = it.assetId, let r = it.resource else {
+            guard ready < window, let it = next, let id = it.assetId, let r = it.resource else {
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 continue
             }
@@ -1362,7 +1379,62 @@ extension TransferManager {
     private func finishBatchLog() {
         guard let b = batchSummary, !b.active else { return }
         Log.info("transfer batch: \(b.files) files, \(b.verified) verified originals, \(b.skipped) already on the PC, \(b.failed) failed")
-        if b.failed == 0 && b.toVerify == 0 && b.files > 0 { Haptics.success() }
+        let pc = SessionModel.shared.hostName
+        if b.failed == 0 && b.toVerify == 0 && b.files > 0 {
+            Haptics.success()
+            notify("Transfer finished", "All \(b.files) originals are on \(pc)" + (b.verified > 0 ? ", verified." : "."))
+        } else if b.failed > 0 {
+            notify("Transfer finished with \(b.failed) problem\(b.failed == 1 ? "" : "s")",
+                   "\(b.finished) of \(b.files) are on \(pc). Open Orion to send the rest again.")
+        }
+    }
+
+    // MARK: Notifications (only when Orion isn't on screen)
+
+    static func askNotificationPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    func notify(_ title: String, _ body: String) {
+        guard UIApplication.shared.applicationState != .active else { return }
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = body
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "orion.transfer.\(UUID().uuidString)", content: c, trigger: nil))
+    }
+
+    // MARK: A desktop stream opened during a batch
+
+    /// "Pause transfer": everything waiting or moving pauses (partial files stay on the PC).
+    func pauseForStream() {
+        for it in items where it.direction == .toPC {
+            switch it.status {
+            case .queued, .sending, .hashing, .verifying:
+                it.flags.pause = true
+                if it.status == .queued && !it.claimed { it.status = .paused }
+                pausedForStream.insert(it.id)
+            default: break
+            }
+        }
+        Log.info("transfer: \(pausedForStream.count) files paused while the desktop is open")
+        scheduleSave()
+    }
+
+    /// Back on the hub: what "Pause transfer" stopped continues.
+    func resumeAfterStream() {
+        guard !pausedForStream.isEmpty else { return }
+        for it in items where pausedForStream.contains(it.id) {
+            it.flags.pause = false
+            if it.status == .paused {
+                it.retryAt = nil
+                it.note = nil
+                it.status = .queued
+            }
+        }
+        Log.info("transfer: \(pausedForStream.count) paused files continue")
+        pausedForStream.removeAll()
+        kick()
     }
 
     // MARK: Saved queue (survives the app being closed)

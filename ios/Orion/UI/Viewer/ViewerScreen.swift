@@ -142,16 +142,28 @@ struct SpeakerModeOverlay: View {
                 .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 Text("Lock the iPhone any time; the sound keeps playing. Play/pause on the lock screen mutes the PC.")
                     .font(.caption2).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.28)).frame(maxWidth: 320)
-                Button {
-                    Task { await session.setSpeakerMode(false) }
-                } label: {
-                    Label("Show screen", systemImage: "display")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 18).padding(.vertical, 10)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .background(.white.opacity(0.08), in: Capsule())
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await session.backToHub() }
+                    } label: {
+                        Label("Hub", systemImage: "square.grid.2x2")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 18).padding(.vertical, 10)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .background(.white.opacity(0.08), in: Capsule())
+                    }
+                    .accessibilityHint("Stops the sound and goes back to the hub")
+                    Button {
+                        Task { await session.setSpeakerMode(false) }
+                    } label: {
+                        Label("Show screen", systemImage: "display")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 18).padding(.vertical, 10)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .background(.white.opacity(0.08), in: Capsule())
+                    }
+                    .accessibilityHint("Turns the screen back on and shows the PC desktop")
                 }
-                .accessibilityHint("Turns the screen back on and shows the PC desktop")
             }
             .padding()
         }
@@ -302,6 +314,11 @@ struct ControlDrawer: View {
                 Text(session.hostName).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.text)
                 Text(session.diagnostics).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
                 Spacer()
+                Button { Task { await session.backToHub() } } label: {
+                    Label("Hub", systemImage: "square.grid.2x2").font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+                .accessibilityLabel("Back to hub")
                 Button(role: .destructive) { Task { await session.disconnect() } } label: {
                     Label("Disconnect", systemImage: "xmark.circle").font(.caption.weight(.semibold))
                 }
@@ -364,6 +381,7 @@ struct PortraitControls: View {
                         Label(AppSettings.shared.showStats ? "Hide stats" : "Show stats", systemImage: "chart.bar.xaxis")
                     }
                     Divider()
+                    Button { Task { await session.backToHub() } } label: { Label("Back to hub", systemImage: "square.grid.2x2") }
                     Button(role: .destructive) { Task { await session.disconnect() } } label: { Label("Disconnect", systemImage: "xmark.circle") }
                 } label: {
                     Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)

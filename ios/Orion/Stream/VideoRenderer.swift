@@ -266,6 +266,7 @@ final class VideoRenderer {
     }
 
     private static func withPointers(_ sets: [Data], _ body: (UnsafePointer<UnsafePointer<UInt8>>, UnsafePointer<Int>) -> OSStatus) -> OSStatus {
+        guard !sets.isEmpty, !sets.contains(where: { $0.isEmpty }) else { return -12712 }  // kCMFormatDescriptionError_InvalidParameter
         let copies = sets.map { d -> UnsafeMutablePointer<UInt8> in
             let p = UnsafeMutablePointer<UInt8>.allocate(capacity: d.count)
             d.copyBytes(to: p, count: d.count)
