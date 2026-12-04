@@ -840,9 +840,13 @@ final class SessionModel {
         Orientation.request(.portrait)
     }
 
-    /// Leaves the Transfer screen: back to the hub when connected, else to the device list.
+    /// Leaves the Transfer screen: always back to the hub it came from. If the PC connection dropped
+    /// meanwhile, the hub shows "Reconnecting…" and brings it back quietly.
     func closeTransfer() {
-        if agent?.isOpen == true { screen = .hub } else { screen = host == nil ? .welcome : .home }
+        screen = .hub
+        if agent?.isOpen != true, host != nil, state != .connecting, state != .negotiating {
+            connect()
+        }
     }
 
     /// The user chose "Share speed": the picture stays on while files move.
