@@ -1,14 +1,13 @@
 # ORION setup (Windows laptop + iPhone, no Mac, no cost)
 
 ## 1. Windows PC (≈ 5 minutes)
-1. Download `Orion-Windows.zip` (from this repo's GitHub Actions → **Windows agent**, or build it — see README).
-2. Extract, right-click **install.ps1 → Run with PowerShell**, approve the admin prompt, answer **Y**.
-   The script:
-   - installs **Sunshine** with winget (if missing) and gives it a random admin password,
-   - installs **Orion Agent** to `C:\Program Files\Orion`, stores Sunshine's password **DPAPI-encrypted**,
-   - adds one firewall rule (TCP 47900, only from your LAN and Tailscale's 100.64.0.0/10),
-   - registers the **OrionAgent** scheduled task (starts at sign-in, no window, restarts if it crashes),
-   - optionally installs **Tailscale**, then shows the **pairing QR code**.
+1. Download **OrionSetup.exe** from the latest [GitHub Release](https://github.com/tarunmeenaofficial-droid/orion/releases/latest)
+   (or Actions → **Windows agent** → `OrionSetup` artifact) and run it like any app. Windows may say
+   "Windows protected your PC" because the installer is not code-signed: click **More info → Run anyway**.
+2. The installer sets up **Sunshine** (with a random admin password, stored **DPAPI-encrypted**), installs
+   **Orion Agent** to `C:\Program Files\Orion`, adds firewall rules for your private network, the hotspot subnet
+   and Tailscale, starts Orion at sign-in (tray icon, no window), optionally installs **Tailscale**, and at the end
+   opens Orion with the **pairing QR code**.
 3. Privacy mode needs no extra setup: the laptop panel goes black at lowest brightness, and that black window is
    excluded from capture, so your iPhone still shows the desktop.
 
@@ -85,4 +84,4 @@ Sunshine's low-latency NVENC settings (P1, no 2-pass, 1-frame VBV, GPU clocks up
 
 ## Revoke / uninstall
 * iPhone: *Settings › Forget PC* (revokes on the PC too). PC tray: *Trusted devices › Revoke*.
-* Uninstall: run `C:\Program Files\Orion\uninstall.ps1` (asks before deleting keys or Sunshine).
+* Uninstall: *Settings › Apps › Installed apps › Orion › Uninstall*.

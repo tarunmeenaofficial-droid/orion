@@ -71,8 +71,8 @@ Hardware latency (input-to-photon) measurements are in progress; see [TESTING.md
 
 Everything is free and **no Mac is needed**. Full guide: **[docs/SETUP.md](docs/SETUP.md)**.
 
-1. **PC:** download `Orion-Windows.zip`, run `install.ps1` (installs Sunshine + Orion Agent, shows a pairing QR).
-2. **iPhone:** download the IPA built by GitHub Actions and install it with Sideloadly.
+1. **PC:** download `OrionSetup.exe` from [Releases](https://github.com/tarunmeenaofficial-droid/orion/releases/latest) and run it (sets up Sunshine + Orion Agent, shows a pairing QR).
+2. **iPhone:** download `Orion.ipa` from the same release and install it with Sideloadly.
 3. **Pair:** open Orion → *Pair PC* → scan the QR → confirm the 6-digit code on the PC.
 
 ## Build from source

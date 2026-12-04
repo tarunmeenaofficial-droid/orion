@@ -3,8 +3,12 @@
 name: iOS
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]   # a version tag also attaches Orion.ipa to that GitHub Release (paths are ignored for tags)
     paths: ["ios/**", "third_party/**", ".github/workflows/ios.yml"]
   workflow_dispatch:
+permissions:
+  contents: write
 defaults:
   run:
     shell: bash  # explicit bash => -eo pipefail, so xcodebuild errors fail the job
@@ -77,3 +81,10 @@ jobs:
           name: Orion-dSYM
           path: ios/Orion-dSYM.zip
           retention-days: 90
+      - name: Attach IPA + symbols to the GitHub Release (version tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp ios/Orion-unsigned.ipa Orion.ipa
+          gh release upload "$GITHUB_REF_NAME" Orion.ipa ios/Orion-dSYM.zip --clobber -R "$GITHUB_REPOSITORY"
