@@ -284,3 +284,38 @@ final class AdaptiveQualityTests: XCTestCase {
         XCTAssertFalse(a.isBad(LinkSample(rttMs: 4, framesShown: 0)))  // static screen sends no frames
     }
 }
+
+final class TransferTests: XCTestCase {
+    func testOnlyPrivateAddressesAreUsedForWiFi() {
+        XCTAssertTrue(TransferManager.isPrivateIPv4("192.168.1.20"))
+        XCTAssertTrue(TransferManager.isPrivateIPv4("192.168.137.1"))   // the PC's own hotspot
+        XCTAssertTrue(TransferManager.isPrivateIPv4("10.0.0.7"))
+        XCTAssertTrue(TransferManager.isPrivateIPv4("172.20.3.4"))
+        XCTAssertFalse(TransferManager.isPrivateIPv4("172.32.0.1"))
+        XCTAssertFalse(TransferManager.isPrivateIPv4("100.101.102.103"))  // Tailscale: internet route
+        XCTAssertFalse(TransferManager.isPrivateIPv4("8.8.8.8"))
+        XCTAssertFalse(TransferManager.isPrivateIPv4("fe80::1"))
+        XCTAssertFalse(TransferManager.isPrivateIPv4("192.168.1"))
+    }
+
+    func testMissingBlockRangesAndSizes() {
+        XCTAssertEqual(TransferManager.blocks([[0, 2], [5, 5]]), [0, 1, 2, 5])
+        XCTAssertEqual(TransferManager.blocks(nil), [])
+        // 10 MB file in 4 MB blocks: 4 + 4 + 2.
+        let size: Int64 = 10 << 20
+        XCTAssertEqual(TransferManager.bytes(of: [0, 1, 2], block: 4 << 20, size: size), size)
+        XCTAssertEqual(TransferManager.bytes(of: [2], block: 4 << 20, size: size), 2 << 20)
+    }
+
+    func testSavedQueueRoundTrip() throws {
+        let s = TransferManager.SavedItem(tid: "tid-1", name: "IMG_0001.MOV", size: 123_456_789, dest: "iphone-videos",
+                                          assetId: "A/L0/001", resName: "IMG_0001.MOV", resType: 2, created: 1, modified: 2,
+                                          state: "done", verified: false, pendingVerify: true, alreadyOnPC: false,
+                                          sha256: String(repeating: "a", count: 64), savedName: "IMG_0001 (1).MOV",
+                                          savedFolder: "iPhone Videos", failure: nil)
+        let back = try JSONDecoder().decode([TransferManager.SavedItem].self, from: JSONEncoder().encode([s]))
+        XCTAssertEqual(back.first?.savedName, "IMG_0001 (1).MOV")
+        XCTAssertEqual(back.first?.pendingVerify, true)
+        XCTAssertEqual(back.first?.size, 123_456_789)
+    }
+}

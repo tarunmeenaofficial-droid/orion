@@ -8,6 +8,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <condition_variable>
 #include <thread>
 #include <vector>
 
@@ -64,6 +65,9 @@ private:
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<int> spare_{0};
+    std::mutex wakeMu_;
+    std::condition_variable wake_;  // a spare tunnel was used: open the next one right away
+    bool used_ = false;             // guarded by wakeMu_
     mutable std::mutex mu_;
     usbmux::Device current_;
     bool attached_ = false;

@@ -59,7 +59,10 @@ static std::string normalizeManual(const std::string& in) {
     return o;
 }
 
-Agent::Agent(Platform& p) : p_(p) {}
+Agent::Agent(Platform& p)
+    : p_(p),
+      segs_([this](const std::string& k) { return p_.folder(k); },
+            [this](const fs::path& f, int64_t c, int64_t m) { p_.setFileTimes(f, c, m); }) {}
 Agent::~Agent() { stop(); }
 
 bool Agent::loadState() {
@@ -356,7 +359,7 @@ void Agent::runSession(std::shared_ptr<TlsConnection> conn, TrustedDevice dev) {
     try { sunshine = p_.sunshineInfo(); } catch (...) { sunshine = json::object(); }
     writeMessage(*conn, json{{"t", "hello.ok"}, {"re", m.id()}, {"hostId", hostId_}, {"hostName", p_.hostName()}, {"sid", sid},
                              {"agentVersion", ORION_VERSION}, {"perms", dev.perms}, {"sunshine", sunshine}, {"privacy", privacy},
-                             {"caps", {"power", "display", "privacy", "audio", "files", "devices", "clipboard"}}});
+                             {"caps", {"power", "display", "privacy", "audio", "files", "devices", "clipboard", "segments", "verify", "space", "have"}}});
     OLOGI("%s session started for '%s' from %s", s->control ? "control" : "files", dev.name.c_str(), conn->peerAddress().c_str());
 
     conn->setIdleTimeoutMs(s->control ? 20000 : 60000);  // control: 5 s pings, 20 s watchdog
@@ -371,7 +374,7 @@ void Agent::runSession(std::shared_ptr<TlsConnection> conn, TrustedDevice dev) {
             if (rr == ReadResult::Malformed || rr == ReadResult::TooLarge) writeMessage(*conn, errorFor(0, "invalid", "malformed frame"));
             break;
         }
-        if (req.type() != "file.chunk") {  // rate limit control messages
+        if (req.type() != "file.chunk" && req.type() != "file.seg.chunk") {  // rate limit control messages
             uint64_t now = monotonicMs();
             tokens = std::min(200.0, tokens + (now - lastRefill) * 0.2);
             lastRefill = now;
@@ -528,6 +531,26 @@ json Agent::dispatch(TlsConnection& c, Session& s, const TrustedDevice& dev, con
     if (t.rfind("file.", 0) == 0) need("files");
     if (t == "file.offer") { json r = up.offer(m.h); r["re"] = m.id(); return r; }
     if (t == "file.chunk") { up.chunk(m.h, m.body); return nullptr; }
+    // Segmented uploads: one big file over several connections at once (cable + Wi-Fi).
+    if (t == "file.seg.open") { json r = segs_.open(m.h); r["re"] = m.id(); return r; }
+    if (t == "file.seg.chunk") { segs_.chunk(m.h, m.body); return nullptr; }
+    if (t == "file.seg.end") { json r = segs_.end(m.h); r["re"] = m.id(); return r; }
+    if (t == "file.seg.cancel") { segs_.cancel(m.h); return okFor(m); }
+    if (t == "file.space") {
+        json r = destinationSpace([this](const std::string& k) { return p_.folder(k); }, m.h);
+        r["re"] = m.id();
+        return r;
+    }
+    if (t == "file.have") {
+        json r = filesPresent([this](const std::string& k) { return p_.folder(k); }, m.h);
+        r["re"] = m.id();
+        return r;
+    }
+    if (t == "file.verify") {
+        json r = verifySavedFile([this](const std::string& k) { return p_.folder(k); }, m.h);
+        r["re"] = m.id();
+        return r;
+    }
     if (t == "file.end") { json r = up.end(m.h); r["re"] = m.id(); broadcast({{"t", "event.transfer"}, {"done", r}}); return r; }
     if (t == "file.cancel") { up.cancel(m.h); return okFor(m); }
     if (t == "file.reveal") {  // "Show on PC": opens Explorer at the folder, with the file selected

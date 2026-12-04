@@ -72,6 +72,26 @@ Sunshine at stream launch (`localAudioPlayMode`) plus local mute on the phone.
 
 `file.reveal{dir, path}` opens Explorer on the PC at that folder, with the file selected.
 
+## Segmented uploads (permission `files`, agent-wide, cap `segments`)
+For big files the iPhone splits the file into fixed blocks (4 MiB) and sends them over several connections at once
+(USB cable + Wi-Fi), in any order:
+`file.seg.open{tid,name,size,block,dest,created?,modified?}` → `file.seg.ready{missing:[[first,last],...]}` (also used to
+resume: it returns only what is still missing). `file.seg.chunk{tid,offset}` + exactly one block (no reply), on any of the
+device's files connections. `file.seg.end{tid,sha256}` → `file.done{...,verifiedOnDisk:true}` after the whole file was read
+back from disk and matched, or `file.seg.incomplete{missing}` (resend those), or error `checksum` (discarded).
+`file.seg.cancel{tid}`. The file is pre-sized on disk; nothing is moved into place before it verifies.
+
+## Batch helpers (caps `space`, `have`)
+- `file.space{dest}` → `{free, total}` bytes of the destination drive (checked before a batch starts).
+- `file.have{dest, files:[{name,size}]}` (≤ 5000) → `{have:[bool], names:[string]}`: a file counts as present when
+  `name`, or `stem (1..20).ext`, exists in the folder with exactly that size. The iPhone skips those.
+
+## Deferred verification (cap `verify`)
+`file.end` / `file.seg.end` with `deferVerify:true` skip the per-file read-back from disk (`verifiedOnDisk:false`); the
+network SHA-256 of a normal upload is still checked immediately. After the batch the iPhone calls
+`file.verify{dest,name,sha256,size}` for each file → `{verified, reason: ""|missing|size|unreadable|checksum}`
+(name must be a plain file name inside the destination folder).
+
 ## USB cable link
 With the iPhone plugged in, the agent asks Apple Mobile Device Service (usbmux, 127.0.0.1:27015 on Windows) for USB devices
 and opens TCP tunnels to port 47901 on the iPhone (`Connect` with PortNumber in network byte order), keeping two spares.

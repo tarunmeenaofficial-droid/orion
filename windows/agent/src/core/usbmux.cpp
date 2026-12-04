@@ -212,6 +212,11 @@ void UsbLink::start() {
 
 void UsbLink::stop() {
     if (!running_.exchange(false)) return;
+    {
+        std::lock_guard<std::mutex> wl(wakeMu_);
+        used_ = true;
+    }
+    wake_.notify_all();
     if (thread_.joinable()) thread_.join();
 }
 
@@ -223,6 +228,8 @@ nlohmann::json UsbLink::status() const {
             {"speedMbps", current_.speedBps / 1000000},
             {"service", daemonSeen_}};
 }
+
+static constexpr int kSpareTunnels = 4;
 
 void UsbLink::loop() {
     bool loggedRefused = false;
@@ -249,8 +256,9 @@ void UsbLink::loop() {
             OLOGI("usb: iPhone cable unplugged");
             lastSerial.clear();
         }
-        // Keep two spare tunnels open to the app while it's running (it listens only while open).
-        while (found && running_ && spare_.load() < 2) {
+        // Keep four spare tunnels open to the app while it's running (it listens only while open):
+        // parallel transfer lanes each take one, and a used one is replaced immediately.
+        while (found && running_ && spare_.load() < kSpareTunnels) {
             int code = -1;
             int fd = usbmux::connectToDevice(daemon_, usb.id, phonePort_, &code);
             if (fd < 0) {
@@ -260,12 +268,21 @@ void UsbLink::loop() {
             }
             loggedRefused = false;
             spare_++;
-            if (!server_.adoptSocket(fd, "usb-cable", [this] { spare_--; })) {
+            if (!server_.adoptSocket(fd, "usb-cable", [this] {
+                    spare_--;
+                    {
+                        std::lock_guard<std::mutex> wl(wakeMu_);
+                        used_ = true;
+                    }
+                    wake_.notify_all();
+                })) {
                 spare_--;
                 break;
             }
         }
-        for (int i = 0; i < 15 && running_; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::unique_lock<std::mutex> lk(wakeMu_);
+        wake_.wait_for(lk, std::chrono::milliseconds(1500), [this] { return !running_ || used_; });
+        used_ = false;
     }
 }
 

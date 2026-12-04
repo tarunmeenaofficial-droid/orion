@@ -9,8 +9,8 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
-    MARKETING_VERSION: "1.7.0"
-    CURRENT_PROJECT_VERSION: "13"
+    MARKETING_VERSION: "1.9.0"
+    CURRENT_PROJECT_VERSION: "15"
     DEVELOPMENT_TEAM: ""   # set your (free) Apple ID team, or let Sideloadly re-sign the IPA
     CODE_SIGN_STYLE: Automatic
 packages:

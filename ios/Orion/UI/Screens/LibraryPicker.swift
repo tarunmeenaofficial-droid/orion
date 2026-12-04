@@ -23,6 +23,8 @@ struct LibraryPicker: View {
     @State private var limited = false
     @State private var denied = false
     @State private var manager = PHCachingImageManager()
+    @State private var sizeCache: [String: Int64] = [:]   // asset id → bytes of its originals
+    @State private var selectedBytes: Int64?
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 4)
 
     private var count: Int { result?.count ?? 0 }
@@ -67,6 +69,7 @@ struct LibraryPicker: View {
             }
         }
         .task { await load() }
+        .task(id: selected) { await measure() }
     }
 
     private var albumMenu: some View {
@@ -96,11 +99,37 @@ struct LibraryPicker: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(selected.isEmpty)
-            Text("\(selected.count) of \(count) selected · untouched originals, SHA-256 verified")
-                .font(.caption2).foregroundStyle(Theme.muted)
+            Text(summary).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted)
         }
         .padding(12)
         .background(.bar)
+    }
+
+    private var summary: String {
+        var s = "\(selected.count) of \(count) selected"
+        if !selected.isEmpty {
+            if let b = selectedBytes { s += " · " + ByteCountFormatter().string(fromByteCount: b) } else { s += " · adding up…" }
+        }
+        return s + " · untouched originals, verified"
+    }
+
+    /// Total size of the selected originals (like a download's size), looked up off the main thread
+    /// and remembered per item, so Select All on thousands of videos stays smooth.
+    private func measure() async {
+        guard !selected.isEmpty else {
+            selectedBytes = 0
+            return
+        }
+        try? await Task.sleep(nanoseconds: 250_000_000)  // wait until the selection settles
+        if Task.isCancelled { return }
+        selectedBytes = nil
+        let missing = selected.filter { sizeCache[$0] == nil }
+        if !missing.isEmpty {
+            let sizes = await Task.detached(priority: .userInitiated) { TransferManager.originalSizes(Array(missing)) }.value
+            if Task.isCancelled { return }
+            sizeCache.merge(sizes) { a, _ in a }
+        }
+        selectedBytes = selected.reduce(Int64(0)) { $0 + (sizeCache[$1] ?? 0) }
     }
 
     private func toggle(_ id: String) {

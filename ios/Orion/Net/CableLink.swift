@@ -37,6 +37,9 @@ final class CableLink: @unchecked Sendable {
     private var spares: [NWConnection] = []                   // tunnels from the PC, unused
     private var waiting: [NWConnection] = []                  // local connections waiting for a tunnel
     private var partner: [ObjectIdentifier: NWConnection] = [:]
+    private var inflight: [ObjectIdentifier: Int] = [:]           // bytes read but not yet handed to the partner
+    private var stalled = Set<ObjectIdentifier>()                  // waiting for inflight to drop
+    private static let maxInflight = 8 << 20
     private var running = false
 
     func start() { q.async { self.startLocked() } }
@@ -134,20 +137,31 @@ final class CableLink: @unchecked Sendable {
         publish()
     }
 
-    /// Copies everything from `src` to its partner, one read in flight at a time (back-pressure:
-    /// the next read waits until the previous chunk has been handed to the other side).
+    /// Copies everything from `src` to its partner. Reading continues while earlier data is still
+    /// being handed over (up to 8 MB per direction), so the cable never sits idle between chunks;
+    /// above that, reading pauses until the other side catches up (back-pressure, bounded memory).
     private func pump(_ src: NWConnection) {
-        src.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, done, error in
+        src.receive(minimumIncompleteLength: 1, maximumLength: 2 << 20) { [weak self] data, _, done, error in
             guard let self else { return }
+            let id = ObjectIdentifier(src)
             if let data, !data.isEmpty {
-                guard let dst = self.partner[ObjectIdentifier(src)] else {
+                guard let dst = self.partner[id] else {
                     self.drop(src)  // the PC never speaks first on a spare tunnel
                     return
                 }
+                let n = data.count
+                self.inflight[id, default: 0] += n
                 dst.send(content: data, completion: .contentProcessed { [weak self] e in
                     guard let self else { return }
-                    if e != nil || done { self.drop(src) } else { self.pump(src) }
+                    if let left = self.inflight[id] { self.inflight[id] = left - n }
+                    if e != nil || done {
+                        self.drop(src)
+                        return
+                    }
+                    if self.stalled.remove(id) != nil { self.pump(src) }
                 })
+                if done { return }
+                if self.inflight[id, default: 0] < Self.maxInflight { self.pump(src) } else { self.stalled.insert(id) }
                 return
             }
             if done || error != nil { self.drop(src) } else { self.pump(src) }
@@ -156,6 +170,8 @@ final class CableLink: @unchecked Sendable {
 
     private func drop(_ c: NWConnection) {
         let id = ObjectIdentifier(c)
+        inflight.removeValue(forKey: id)
+        stalled.remove(id)
         spares.removeAll { $0 === c }
         waiting.removeAll { $0 === c }
         if let other = partner.removeValue(forKey: id) {
@@ -172,6 +188,7 @@ final class CableLink: @unchecked Sendable {
             if CableStatus.shared.available != avail {
                 CableStatus.shared.available = avail
                 Log.info(avail ? "cable: PC connected over USB" : "cable: no USB link")
+                if avail { SessionModel.shared.transfers.connectionAvailable() }
             }
         }
     }

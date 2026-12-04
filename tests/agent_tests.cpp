@@ -20,6 +20,9 @@
 #include <iostream>
 #include <random>
 #include <thread>
+#include <chrono>
+#include <mutex>
+#include <algorithm>
 
 #include "../windows/agent/src/core/agent.hpp"
 #include "../windows/agent/src/core/paths.hpp"
@@ -650,6 +653,244 @@ static void integrationTests() {
     CHECK(files.call({{"t", "file.offer"}, {"tid", "x"}, {"name", "a"}, {"size", 1}, {"sha256", std::string(64, 'a')}})["code"] == "invalid");
     CHECK(files.call({{"t", "file.offer"}, {"tid", "tid-huge-00001"}, {"name", "a"}, {"size", (uint64_t)1 << 60},
                       {"sha256", std::string(64, 'a')}})["code"] == "no_space");
+
+    std::cout << "[it] segmented upload over two connections at once (cable + Wi-Fi)\n";
+    {
+        const size_t blk = 64 * 1024;
+        Bytes vid = randomData(blk * 9 + 777, 21);  // 10 blocks, short tail
+        std::string vsha = toHex(crypto::sha256(vid));
+        TestClient a(port, fp, &phone), b(port, fp, &phone);
+        a.hello("files");
+        b.hello("files");
+        json o = a.call({{"t", "file.seg.open"}, {"tid", "tid-seg-000001"}, {"name", "IMG_9001.MOV"}, {"size", (uint64_t)vid.size()},
+                         {"block", blk}, {"dest", "iphone-videos"}, {"created", 1700000000000LL}});
+        CHECK(o["t"] == "file.seg.ready" && o["missing"] == json::array({json::array({0, 9})}));
+        auto blockOf = [&](size_t i) { return Bytes(vid.begin() + i * blk, vid.begin() + std::min(vid.size(), (i + 1) * blk)); };
+        // Out of order, split across both connections; block 6 held back.
+        for (size_t i : {9, 0, 4, 2, 8}) a.send({{"t", "file.seg.chunk"}, {"tid", "tid-seg-000001"}, {"offset", i * blk}}, blockOf(i));
+        for (size_t i : {1, 3, 5, 7}) b.send({{"t", "file.seg.chunk"}, {"tid", "tid-seg-000001"}, {"offset", i * blk}}, blockOf(i));
+        b.call({{"t", "ping"}});
+        a.call({{"t", "ping"}});
+        json inc = a.call({{"t", "file.seg.end"}, {"tid", "tid-seg-000001"}, {"sha256", vsha}});
+        CHECK(inc["t"] == "file.seg.incomplete" && inc["missing"] == json::array({json::array({6, 6})}));
+        // A reconnect/second route asking again sees exactly what is missing.
+        json again = b.call({{"t", "file.seg.open"}, {"tid", "tid-seg-000001"}, {"name", "IMG_9001.MOV"}, {"size", (uint64_t)vid.size()},
+                             {"block", blk}, {"dest", "iphone-videos"}});
+        CHECK(again["missing"] == json::array({json::array({6, 6})}));
+        // Bad offsets / lengths are refused.
+        CHECK(b.call({{"t", "file.seg.chunk"}, {"id", 9001}, {"tid", "tid-seg-000001"}, {"offset", 5}}, Bytes(10, 1))["t"] == "error");
+        b.send({{"t", "file.seg.chunk"}, {"tid", "tid-seg-000001"}, {"offset", 6 * blk}}, blockOf(6));
+        b.call({{"t", "ping"}});
+        json done = a.call({{"t", "file.seg.end"}, {"tid", "tid-seg-000001"}, {"sha256", vsha}});
+        CHECK(done["t"] == "file.done" && done["verifiedOnDisk"] == true && done["size"] == vid.size());
+        fs::path got = home / "files" / "downloads" / "iPhone Videos" / "IMG_9001.MOV";
+        CHECK(fs::exists(got) && fileSha(got) == vsha);
+        // Wrong checksum: discarded, nothing left behind.
+        Bytes small = randomData(blk + 5, 22);
+        a.call({{"t", "file.seg.open"}, {"tid", "tid-seg-000002"}, {"name", "bad.MOV"}, {"size", (uint64_t)small.size()}, {"block", blk},
+                {"dest", "iphone-videos"}});
+        a.send({{"t", "file.seg.chunk"}, {"tid", "tid-seg-000002"}, {"offset", 0}}, Bytes(small.begin(), small.begin() + blk));
+        a.send({{"t", "file.seg.chunk"}, {"tid", "tid-seg-000002"}, {"offset", blk}}, Bytes(small.begin() + blk, small.end()));
+        CHECK(a.call({{"t", "file.seg.end"}, {"tid", "tid-seg-000002"}, {"sha256", std::string(64, 'c')}})["code"] == "checksum");
+        CHECK(!fs::exists(home / "files" / "downloads" / "iPhone Videos" / "bad.MOV"));
+        CHECK(a.call({{"t", "file.seg.open"}, {"tid", "tid-seg-000003"}, {"name", "x"}, {"size", 10}, {"block", 1}})["code"] == "invalid");
+        CHECK(a.call({{"t", "file.seg.cancel"}, {"tid", "tid-seg-000002"}})["t"] == "ok");
+    }
+
+    std::cout << "[it] deferred verification: send everything first, verify the batch at the end\n";
+    {
+        TestClient c(port, fp, &phone);
+        c.hello("files");
+        Bytes v1 = randomData(300000, 31), v2 = randomData(5 * 65536 + 3, 32);
+        std::string s1 = toHex(crypto::sha256(v1)), s2 = toHex(crypto::sha256(v2));
+        CHECK(c.call({{"t", "file.offer"}, {"tid", "tid-defer-0001"}, {"name", "IMG_7001.MOV"}, {"size", (uint64_t)v1.size()},
+                      {"dest", "iphone-videos"}})["t"] == "file.accept");
+        c.send({{"t", "file.chunk"}, {"tid", "tid-defer-0001"}, {"offset", 0}}, v1);
+        json d1 = c.call({{"t", "file.end"}, {"tid", "tid-defer-0001"}, {"sha256", s1}, {"deferVerify", true}});
+        CHECK(d1["t"] == "file.done" && d1["verifiedOnDisk"] == false && d1["name"] == "IMG_7001.MOV");
+        c.call({{"t", "file.seg.open"}, {"tid", "tid-defer-0002"}, {"name", "IMG_7002.MOV"}, {"size", (uint64_t)v2.size()},
+                {"block", 65536}, {"dest", "iphone-videos"}});
+        for (size_t o = 0; o < v2.size(); o += 65536)
+            c.send({{"t", "file.seg.chunk"}, {"tid", "tid-defer-0002"}, {"offset", o}},
+                   Bytes(v2.begin() + o, v2.begin() + std::min(v2.size(), o + 65536)));
+        json d2 = c.call({{"t", "file.seg.end"}, {"tid", "tid-defer-0002"}, {"sha256", s2}, {"deferVerify", true}});
+        CHECK(d2["t"] == "file.done" && d2["verifiedOnDisk"] == false);
+        // The batch check at the end.
+        auto verify = [&](const std::string& name, const std::string& sha, size_t size) {
+            return c.call({{"t", "file.verify"}, {"dest", "iphone-videos"}, {"name", name}, {"sha256", sha}, {"size", size}});
+        };
+        CHECK(verify("IMG_7001.MOV", s1, v1.size())["verified"] == true);
+        CHECK(verify("IMG_7002.MOV", s2, v2.size())["verified"] == true);
+        // A corrupted copy is caught; names can't escape the folder.
+        fs::path f1 = home / "files" / "downloads" / "iPhone Videos" / "IMG_7001.MOV";
+        { std::fstream f(f1, std::ios::in | std::ios::out | std::ios::binary); f.seekp(1000); f.put('X'); }
+        json bad = verify("IMG_7001.MOV", s1, v1.size());
+        CHECK(bad["verified"] == false && bad["reason"] == "checksum");
+        CHECK(verify("missing.MOV", s1, 10)["reason"] == "missing");
+        CHECK(verify("../../etc/passwd", s1, 10)["code"] == "invalid");
+        CHECK(c.call({{"t", "file.verify"}, {"dest", "../x"}, {"name", "a"}, {"sha256", s1}, {"size", 1}})["code"] != "ok");
+    }
+
+    std::cout << "[it] batch helpers: free space, files already on the PC, many small files on one connection\n";
+    {
+        TestClient c(port, fp, &phone);
+        c.hello("files");
+        json sp = c.call({{"t", "file.space"}, {"dest", "iphone-videos"}});
+        CHECK(sp["t"] == "ok" && sp["free"].get<uint64_t>() > 0 && sp["total"].get<uint64_t>() >= sp["free"].get<uint64_t>());
+        // 60 small originals back to back (600 KB-class videos): no per-file wait, all verify.
+        std::vector<std::pair<std::string, std::string>> sent;
+        for (int i = 0; i < 60; i++) {
+            Bytes v = randomData(1000 + i * 977, 100 + i);
+            std::string sha = toHex(crypto::sha256(v)), tid = "tid-small-" + std::to_string(1000 + i);
+            std::string name = "IMG_8" + std::to_string(100 + i) + ".MOV";
+            CHECK(c.call({{"t", "file.offer"}, {"tid", tid}, {"name", name}, {"size", (uint64_t)v.size()}, {"dest", "iphone-videos"}})["t"] ==
+                  "file.accept");
+            c.send({{"t", "file.chunk"}, {"tid", tid}, {"offset", 0}}, v);
+            json d = c.call({{"t", "file.end"}, {"tid", tid}, {"sha256", sha}, {"deferVerify", true}});
+            CHECK(d["t"] == "file.done" && d["name"] == name);
+            sent.push_back({name, sha});
+        }
+        int ok = 0;
+        for (int i = 0; i < 60; i++)
+            ok += c.call({{"t", "file.verify"}, {"dest", "iphone-videos"}, {"name", sent[i].first}, {"sha256", sent[i].second},
+                          {"size", 1000 + i * 977}})["verified"] == true;
+        CHECK(ok == 60);
+        json files = json::array();
+        files.push_back({{"name", "IMG_8100.MOV"}, {"size", 1000}});          // there, same size
+        files.push_back({{"name", "IMG_8101.MOV"}, {"size", 5}});             // there, other size
+        files.push_back({{"name", "IMG_9999.MOV"}, {"size", 10}});            // not there
+        files.push_back({{"name", "../IMG_8100.MOV"}, {"size", 1000}});       // never outside the folder
+        json have = c.call({{"t", "file.have"}, {"dest", "iphone-videos"}, {"files", files}});
+        CHECK(have["have"] == json::array({true, false, false, false}));
+        CHECK(have["names"][0] == "IMG_8100.MOV" && have["names"][2] == "");
+        {  // a copy saved under a numbered name counts too
+            Bytes v = randomData(4321, 9);
+            std::string sha = toHex(crypto::sha256(v));
+            for (const char* tid : {"tid-dupe-0001", "tid-dupe-0002"}) {
+                c.call({{"t", "file.offer"}, {"tid", tid}, {"name", "IMG_8200.MOV"}, {"size", (uint64_t)v.size()}, {"dest", "iphone-videos"}});
+                c.send({{"t", "file.chunk"}, {"tid", tid}, {"offset", 0}}, Bytes(4321, 1));
+                c.call({{"t", "file.end"}, {"tid", tid}, {"sha256", toHex(crypto::sha256(Bytes(4321, 1)))}, {"deferVerify", true}});
+            }
+            json f2 = json::array();
+            f2.push_back({{"name", "IMG_8200.MOV"}, {"size", 4321}});
+            CHECK(c.call({{"t", "file.have"}, {"dest", "iphone-videos"}, {"files", f2}})["names"][0] == "IMG_8200.MOV");
+            fs::remove(home / "files" / "downloads" / "iPhone Videos" / "IMG_8200.MOV");
+            CHECK(c.call({{"t", "file.have"}, {"dest", "iphone-videos"}, {"files", f2}})["names"][0] == "IMG_8200 (1).MOV");
+            (void)sha;
+        }
+        CHECK(c.call({{"t", "file.have"}, {"dest", "iphone-videos"}})["code"] == "invalid");
+    }
+
+    std::cout << "[it] a mixed batch over 6 parallel lanes (tiny, medium and split big videos), then the batch check\n";
+    {
+        struct F {
+            std::string name, tid, sha;
+            size_t size;
+            uint32_t seed;
+        };
+        std::vector<F> files;
+        int n = 0;
+        auto add = [&](size_t size, int count) {
+            for (int i = 0; i < count; i++, n++)
+                files.push_back({"MIX_" + std::to_string(1000 + n) + ".MOV", "tid-mix-" + std::to_string(100000 + n), "", size, (uint32_t)(500 + n)});
+        };
+        add(600 * 1000 + 13, 40);      // 600 KB clips
+        add(7 * 1000 * 1000 + 1, 8);   // 7 MB
+        add(25 * 1000 * 1000 + 3, 2);  // 25 MB
+        add(40 * 1000 * 1000 + 7, 2);  // big: split into blocks over two connections
+        // Mix the order like a real library.
+        std::mt19937 rng(7);
+        std::shuffle(files.begin(), files.end(), rng);
+        std::atomic<size_t> next{0};
+        std::atomic<int> okCount{0}, errCount{0};
+        std::vector<std::string> shas(files.size());
+        std::mutex claimMu;
+        std::vector<bool> taken(files.size(), false);
+        const size_t big = 32ull << 20;
+        auto t0 = std::chrono::steady_clock::now();
+        auto lane = [&](int li) {
+            try {
+                TestClient c(port, fp, &phone);
+                c.hello("files");
+                for (;;) {
+                    size_t idx = files.size();
+                    {
+                        std::lock_guard<std::mutex> lk(claimMu);
+                        for (size_t i = 0; i < files.size(); i++)
+                            if (!taken[i] && (li < 3 || files[i].size < big)) {
+                                taken[i] = true;
+                                idx = i;
+                                break;
+                            }
+                    }
+                    if (idx == files.size()) return;
+                    const F& f = files[idx];
+                    Bytes data = randomData(f.size, f.seed);
+                    std::string sha = toHex(crypto::sha256(data));
+                    shas[idx] = sha;
+                    json done;
+                    if (f.size >= big) {
+                        TestClient other(port, fp, &phone);  // the second route
+                        other.hello("files");
+                        c.call({{"t", "file.seg.open"}, {"tid", f.tid}, {"name", f.name}, {"size", (uint64_t)f.size}, {"block", (uint64_t)kChunkSize},
+                                {"dest", "iphone-videos"}});
+                        size_t i = 0;
+                        for (size_t o = 0; o < f.size; o += kChunkSize, i++) {
+                            Bytes blk(data.begin() + o, data.begin() + std::min(f.size, o + kChunkSize));
+                            (i % 2 ? other : c).send({{"t", "file.seg.chunk"}, {"tid", f.tid}, {"offset", (uint64_t)o}}, blk);
+                        }
+                        other.call({{"t", "ping"}});
+                        done = c.call({{"t", "file.seg.end"}, {"tid", f.tid}, {"sha256", sha}, {"deferVerify", true}});
+                    } else {
+                        json acc = c.call({{"t", "file.offer"}, {"tid", f.tid}, {"name", f.name}, {"size", (uint64_t)f.size}, {"dest", "iphone-videos"}});
+                        if (acc["t"] != "file.accept") throw std::runtime_error("offer refused: " + acc.dump());
+                        for (size_t o = 0; o < f.size; o += kChunkSize)
+                            c.send({{"t", "file.chunk"}, {"tid", f.tid}, {"offset", (uint64_t)o}},
+                                   Bytes(data.begin() + o, data.begin() + std::min(f.size, o + kChunkSize)));
+                        done = c.call({{"t", "file.end"}, {"tid", f.tid}, {"sha256", sha}, {"deferVerify", true}});
+                    }
+                    if (done["t"] == "file.done" && done["name"] == f.name && done["verifiedOnDisk"] == false) okCount++; else {
+                        errCount++;
+                        std::cerr << "lane " << li << " " << f.name << ": " << done.dump() << "\n";
+                    }
+                }
+            } catch (const std::exception& e) {
+                errCount++;
+                std::cerr << "lane " << li << " failed: " << e.what() << "\n";
+            }
+        };
+        std::vector<std::thread> lanes;
+        for (int li = 0; li < 6; li++) lanes.emplace_back(lane, li);
+        for (auto& t : lanes) t.join();
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        size_t total = 0;
+        for (auto& f : files) total += f.size;
+        std::cout << "    " << files.size() << " files, " << total / 1000000 << " MB in " << secs << " s (" << (total / 1e6 / secs)
+                  << " MB/s through TLS on this machine)\n";
+        CHECK(okCount == (int)files.size() && errCount == 0);
+        // The batch check at the end: every file read back from disk and compared.
+        TestClient v(port, fp, &phone);
+        v.hello("files");
+        int verified = 0;
+        auto tv = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < files.size(); i++)
+            verified += v.call({{"t", "file.verify"}, {"dest", "iphone-videos"}, {"name", files[i].name}, {"sha256", shas[i]},
+                                {"size", (uint64_t)files[i].size}})["verified"] == true;
+        std::cout << "    batch check: " << verified << "/" << files.size() << " verified in "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count() << " s\n";
+        CHECK(verified == (int)files.size());
+    }
+
+    std::cout << "[unit] SHA-256 known answers (incremental == one-shot)\n";
+    {
+        CHECK(toHex(crypto::sha256(Bytes{})) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        Bytes abc{'a', 'b', 'c'};
+        CHECK(toHex(crypto::sha256(abc)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        Bytes big = randomData(3 * 1000 * 1000 + 7, 77);
+        crypto::Sha256 h;
+        for (size_t o = 0; o < big.size(); o += 999983) h.update(big.data() + o, std::min<size_t>(999983, big.size() - o));
+        CHECK(h.finishHex() == toHex(crypto::sha256(big)));
+    }
 
     std::cout << "[it] upload resume after connection loss\n";
     Bytes video = randomData(7 * kChunkSize + 5, 7);

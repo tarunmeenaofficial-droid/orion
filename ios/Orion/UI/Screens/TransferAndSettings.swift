@@ -36,6 +36,112 @@ struct CableBanner: View {
     }
 }
 
+/// The whole batch as one bar, like a browser download: "86 GB of 274 GB · 52 MB/s · 1 h 02 min left",
+/// then the final check, then the result.
+struct BatchProgressCard: View {
+    @Environment(SessionModel.self) private var session
+    var dark = false
+
+    var body: some View {
+        let t = session.transfers
+        if let b = t.batchSummary {
+            let fmt = ByteCountFormatter()
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(title(b, t)).font(.headline)
+                    Spacer()
+                    Text("\(b.finished)/\(b.files) files").font(.caption.monospacedDigit()).foregroundStyle(muted)
+                }
+                if let problem = t.spaceProblem {
+                    Text(problem).font(.caption).foregroundStyle(.orange)
+                    Button("Resume all") { t.resumeAll() }.buttonStyle(.bordered)
+                } else if let v = t.verifying {
+                    ProgressView(value: Double(v.done), total: Double(max(v.total, 1))).tint(Color.green)
+                    Text("Final check: each file on the PC compared with the iPhone's original (SHA-256)… \(v.done) of \(v.total)")
+                        .font(.caption).foregroundStyle(muted)
+                } else {
+                    ProgressView(value: b.fraction).tint(b.failed > 0 && !b.active ? Color.orange : (b.active ? Color.accentColor : Color.green))
+                    Text(detail(b, fmt)).font(.caption.monospacedDigit()).foregroundStyle(muted)
+                }
+                if b.verified > 0 || b.skipped > 0 {
+                    Text(counts(b)).font(.caption2.monospacedDigit()).foregroundStyle(muted)
+                }
+                if !b.active && b.failed > 0 && t.spaceProblem == nil {
+                    Button("Send the \(b.failed) failed again") { t.resumeAll() }.buttonStyle(.bordered)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var muted: Color { dark ? .white.opacity(0.5) : Theme.muted }
+
+    private func title(_ b: TransferManager.BatchSummary, _ t: TransferManager) -> String {
+        if t.spaceProblem != nil { return "Not enough space on the PC" }
+        if t.verifying != nil { return "Checking originals…" }
+        if b.active { return b.paused > 0 && b.paused + b.finished + b.failed == b.files ? "Paused" : "Sending \(b.files) file\(b.files == 1 ? "" : "s")" }
+        if b.failed > 0 { return "\(b.finished) done · \(b.failed) failed" }
+        if b.toVerify > 0 { return "Sent · final check pending" }
+        return b.skipped > 0 ? "✓ All \(b.files) originals are on the PC" : "✓ All \(b.files) originals sent and verified"
+    }
+
+    private func detail(_ b: TransferManager.BatchSummary, _ f: ByteCountFormatter) -> String {
+        var s = "\(f.string(fromByteCount: b.done)) of \(f.string(fromByteCount: b.total))"
+        guard b.active else { return s }
+        if b.bytesPerSecond > 0 { s += String(format: " · %.1f MB/s", b.bytesPerSecond / 1_000_000) }
+        if let left = b.secondsLeft { s += " · \(TransferRow.duration(TimeInterval(left))) left" }
+        if b.viaBoth { s += " · cable + Wi-Fi" } else if b.viaCable { s += " · cable" }
+        return s
+    }
+
+    private func counts(_ b: TransferManager.BatchSummary) -> String {
+        var parts: [String] = []
+        if b.verified > 0 { parts.append("\(b.verified) verified originals") }
+        if b.skipped > 0 { parts.append("\(b.skipped) already on the PC (skipped)") }
+        if b.toVerify > 0 { parts.append("\(b.toVerify) waiting for the check") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Every file of the list, with a filter (the main screen shows only what's moving and problems).
+struct AllTransfersView: View {
+    let transfers: TransferManager
+    var onReveal: ((TransferManager.Item) -> Void)?
+    @State private var filter = 0
+
+    private var shown: [TransferManager.Item] {
+        switch filter {
+        case 1: return transfers.items.filter { ![.done, .cancelled].contains($0.status) && !isFailed($0) }
+        case 2: return transfers.items.filter { $0.status == .done }
+        case 3: return transfers.items.filter { isFailed($0) }
+        default: return transfers.items
+        }
+    }
+
+    private func isFailed(_ it: TransferManager.Item) -> Bool {
+        if case .failed = it.status { return true }
+        return false
+    }
+
+    var body: some View {
+        List {
+            Picker("Show", selection: $filter) {
+                Text("All").tag(0)
+                Text("To do").tag(1)
+                Text("Done").tag(2)
+                Text("Failed").tag(3)
+            }
+            .pickerStyle(.segmented)
+            .listRowBackground(Color.clear)
+            ForEach(shown) { item in
+                TransferRow(item: item, manager: transfers, onReveal: onReveal)
+            }
+        }
+        .navigationTitle("All files (\(transfers.items.count))")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 struct TransferView: View {
     @Environment(SessionModel.self) private var session
     @State private var picking: LibraryPicker.Kind?
@@ -50,6 +156,7 @@ struct TransferView: View {
         List {
             Section {
                 CableBanner()
+                BatchProgressCard()
                 if transfers.preparing > 0 {
                     HStack(spacing: 10) {
                         ProgressView()
@@ -79,7 +186,9 @@ struct TransferView: View {
                         InfoLine(icon: "calendar", text: "Dates kept: on the PC, \"Date created\" and \"Date modified\" are when the photo or video was taken, so folders sort correctly.")
                         InfoLine(icon: "livephoto", text: "Live Photos send the picture and its short video. Edited photos send the original and the edited copy, marked \"(edited)\".")
                         InfoLine(icon: "icloud.and.arrow.down", text: "With iCloud \"Optimize Storage\", the full original is downloaded from iCloud first; that needs internet and takes longer.")
-                        InfoLine(icon: "checkmark.shield", text: "Checked twice: a SHA-256 fingerprint of the iPhone file must match what the PC received and the file read back from the PC's disk. Only then does it show ✓.")
+                        InfoLine(icon: "checkmark.shield", text: "Verified: the PC reads every saved file back from its disk and its SHA-256 fingerprint must match the iPhone's original. This runs in the background while the rest is sending, so no file waits for it; the result is shown at the end.")
+                        InfoLine(icon: "doc.on.doc", text: "Copy, not move: nothing is removed from this iPhone. Files that are already on the PC (same name and size) are skipped, so sending the same videos again only moves what's missing.")
+                        InfoLine(icon: "lock.iphone", text: "Lock the iPhone or use other apps: the batch keeps going. If iOS still closes Orion, the batch continues where it stopped the next time you open it.")
                         InfoLine(icon: "lock", text: "Goes straight to your PC over the encrypted Orion connection; nothing passes through a cloud.")
                         InfoLine(icon: "play.rectangle", text: "On Windows, HEIC photos and HEVC videos open in the Photos app with Microsoft's HEIF/HEVC extensions, or in VLC (free).")
                     }
@@ -118,13 +227,25 @@ struct TransferView: View {
                 }
             }
             if !transfers.items.isEmpty {
+                // Only what's moving and what needs attention: thousands of rows here would slow
+                // the screen down; the full list is one tap away.
+                let moving = transfers.items.filter { [.sending, .receiving, .verifying, .hashing].contains($0.status) }
+                let failed = Array(transfers.items.filter { if case .failed = $0.status { return true } else { return false } }.prefix(50))
                 Section {
-                    ForEach(transfers.items) { item in
+                    ForEach(moving) { item in
                         TransferRow(item: item, manager: transfers) { done in reveal(dest: done.dest, name: done.savedName) }
+                    }
+                    ForEach(failed) { item in
+                        TransferRow(item: item, manager: transfers) { done in reveal(dest: done.dest, name: done.savedName) }
+                    }
+                    NavigationLink {
+                        AllTransfersView(transfers: transfers) { done in reveal(dest: done.dest, name: done.savedName) }
+                    } label: {
+                        Label("All files (\(transfers.items.count))", systemImage: "list.bullet")
                     }
                 } header: {
                     HStack {
-                        Text("Transfers · \(transfers.doneCount) done · \(transfers.pendingCount) pending")
+                        Text(moving.isEmpty ? "Transfers" : "Moving now")
                         Spacer()
                         Button("Clear finished") { transfers.clearFinished() }.font(.caption)
                     }
@@ -259,12 +380,14 @@ struct TransferRow: View {
             let pct = Int((item.progress * 100).rounded(.down))
             let speed = item.bytesPerSecond > 0 ? " · " + f.string(fromByteCount: Int64(item.bytesPerSecond)) + "/s" : ""
             let eta = item.eta.map { " · \(TransferRow.duration($0)) left" } ?? ""
-            return "\(pct)% · \(f.string(fromByteCount: item.transferred)) of \(size)\(speed)\(eta)\(item.viaCable ? " · cable" : "")"
+            return "\(pct)% · \(f.string(fromByteCount: item.transferred)) of \(size)\(speed)\(eta)\(item.viaBoth ? " · cable + Wi-Fi" : (item.viaCable ? " · cable" : ""))"
         case .paused: return "Paused · \(f.string(fromByteCount: item.transferred)) of \(size)"
-        case .verifying: return "Verifying on the PC (SHA-256, then re-read from disk)…"
+        case .verifying: return "Finishing on the PC…"
         case .done:
             let place = item.savedFolder.map { " · Downloads › \($0)" } ?? ""
-            return "\(size)\(place) · verified\(item.deletedFromPhone ? " · removed from iPhone" : "")"
+            let check = item.alreadyOnPC ? "already on the PC (skipped)"
+                : (item.verified ? "verified original" : (item.pendingVerify ? "sent · being checked" : "sent"))
+            return "\(size)\(place) · \(check)\(item.deletedFromPhone ? " · removed from iPhone" : "")"
         case .failed(let m): return m
         case .cancelled: return "Cancelled"
         }
@@ -288,7 +411,8 @@ struct TransferRow: View {
                     .font(.caption).buttonStyle(.bordered).disabled(saved)
             } else if item.direction == .toPC, let onReveal {
                 Button { onReveal(item) } label: {
-                    Label("Show on PC", systemImage: "checkmark.seal.fill").labelStyle(.iconOnly).foregroundStyle(Theme.green)
+                    Label("Show on PC", systemImage: item.verified ? "checkmark.seal.fill" : "checkmark.circle")
+                        .labelStyle(.iconOnly).foregroundStyle(item.verified ? Theme.green : Theme.muted)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Verified. Show on PC")

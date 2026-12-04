@@ -141,8 +141,17 @@ final class TransferHistory {
                       savedName: it.savedName ?? it.name, sha256: it.sha256 ?? "", date: Date())
         entries.insert(e, at: 0)
         if entries.count > 1000 { entries.removeLast(entries.count - 1000) }
-        save()
+        // Thousands of files finish in a batch: write the list at most every few seconds.
+        guard !saveScheduled else { return }
+        saveScheduled = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            self.saveScheduled = false
+            self.save()
+        }
     }
+
+    @ObservationIgnored private var saveScheduled = false
 
     func clear() {
         entries.removeAll()

@@ -8,7 +8,19 @@
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
 
+#include <algorithm>
 #include <cstring>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#endif
 
 namespace orion::crypto {
 
@@ -74,6 +86,62 @@ std::string randomDigits(size_t n) {
 
 std::string randomHex(size_t nBytes) { return toHex(randomBytes(nBytes)); }
 
+#ifdef _WIN32
+// Windows' own SHA-256 (CNG / SymCrypt) uses the CPU's SHA instructions: about 6-7x faster than the
+// portable code, which matters when whole batches of videos are read back and checked. Falls back
+// to mbedTLS if CNG is unavailable.
+namespace {
+BCRYPT_ALG_HANDLE cngSha256() {
+    static BCRYPT_ALG_HANDLE alg = [] {
+        BCRYPT_ALG_HANDLE a = nullptr;
+        if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) a = nullptr;
+        return a;
+    }();
+    return alg;
+}
+}  // namespace
+
+struct Sha256::Impl {
+    BCRYPT_HASH_HANDLE h = nullptr;
+    mbedtls_sha256_context c;
+};
+Sha256::Sha256() : d(new Impl) {
+    mbedtls_sha256_init(&d->c);
+    if (BCRYPT_ALG_HANDLE a = cngSha256()) {
+        if (BCryptCreateHash(a, &d->h, nullptr, 0, nullptr, 0, 0) != 0) d->h = nullptr;
+    }
+    if (!d->h) mbedtls_sha256_starts(&d->c, 0);
+}
+Sha256::~Sha256() {
+    if (d->h) BCryptDestroyHash(d->h);
+    mbedtls_sha256_free(&d->c);
+}
+void Sha256::update(const void* data, size_t n) {
+    if (!d->h) {
+        mbedtls_sha256_update(&d->c, (const unsigned char*)data, n);
+        return;
+    }
+    auto p = (PUCHAR)data;
+    while (n > 0) {
+        ULONG part = (ULONG)std::min<size_t>(n, 1u << 30);
+        BCryptHashData(d->h, p, part, 0);
+        p += part;
+        n -= part;
+    }
+}
+Bytes Sha256::finish() {
+    Bytes out(32);
+    if (d->h) {
+        BCryptFinishHash(d->h, out.data(), 32, 0);
+        BCryptDestroyHash(d->h);
+        d->h = nullptr;
+        mbedtls_sha256_starts(&d->c, 0);  // object stays usable (as with mbedTLS)
+    } else {
+        mbedtls_sha256_finish(&d->c, out.data());
+    }
+    return out;
+}
+#else
 struct Sha256::Impl {
     mbedtls_sha256_context c;
 };
@@ -88,12 +156,13 @@ Bytes Sha256::finish() {
     mbedtls_sha256_finish(&d->c, out.data());
     return out;
 }
+#endif
 std::string Sha256::finishHex() { return toHex(finish()); }
 
 Bytes sha256(const void* data, size_t n) {
-    Bytes out(32);
-    mbedtls_sha256((const unsigned char*)data, n, out.data(), 0);
-    return out;
+    Sha256 h;
+    h.update(data, n);
+    return h.finish();
 }
 
 std::string pairingSas(const std::string& agentFpHex, const std::string& clientFpHex, const std::string& nonce) {

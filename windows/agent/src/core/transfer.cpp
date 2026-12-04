@@ -61,6 +61,26 @@ static fs::path partialDir(const fs::path& root) {
     return d;
 }
 
+// Atomic, non-clobbering move of a finished partial into place: "name.ext", else "name (2).ext"...
+static fs::path moveIntoPlace(const fs::path& part, const fs::path& dir, const std::string& safeName) {
+    fs::path dest;
+    for (int attempt = 0; attempt < 20; attempt++) {
+        dest = paths::uniqueDestination(dir, safeName);
+        if (dest.empty()) break;
+#if defined(_WIN32)
+        if (MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_WRITE_THROUGH)) return dest;  // fails if dest exists
+        if (GetLastError() != ERROR_ALREADY_EXISTS && GetLastError() != ERROR_FILE_EXISTS) return {};
+#else
+        std::error_code ec;
+        if (!fs::exists(dest)) {
+            fs::rename(part, dest, ec);
+            return ec ? fs::path() : dest;
+        }
+#endif
+    }
+    return {};
+}
+
 static bool hashPrefix(const fs::path& p, uint64_t len, crypto::Sha256& h) {
     std::ifstream in(p, std::ios::binary);
     if (!in) return false;
@@ -196,34 +216,17 @@ json UploadReceiver::end(const json& h) {
         active_.erase(tid);
         throw ApiError("checksum", "SHA-256 mismatch; file discarded");
     }
-    // Atomic, non-clobbering move into place.
-    fs::path dest;
-    for (int attempt = 0; attempt < 20; attempt++) {
-        dest = paths::uniqueDestination(a.dir, a.safeName);
-        if (dest.empty()) break;
-#if defined(_WIN32)
-        if (MoveFileExW(a.partPath.c_str(), dest.c_str(), MOVEFILE_WRITE_THROUGH)) break;  // fails if dest exists
-        if (GetLastError() != ERROR_ALREADY_EXISTS && GetLastError() != ERROR_FILE_EXISTS) {
-            dest.clear();
-            break;
-        }
-#else
-        std::error_code ec;
-        if (!fs::exists(dest)) {
-            fs::rename(a.partPath, dest, ec);
-            if (!ec) break;
-            dest.clear();
-            break;
-        }
-#endif
-    }
+    fs::path dest = moveIntoPlace(a.partPath, a.dir, a.safeName);
     if (dest.empty()) throw ApiError("io", "could not move file into place");
     // Read the finished file back from disk and hash it again: proves the bytes that landed on
-    // the SSD are the original, not just the bytes that went through the network.
+    // the SSD are the original, not just the bytes that went through the network. With
+    // "deferVerify" the iPhone does this for the whole batch at the end instead (file.verify), so
+    // the next file starts right away.
+    bool deferVerify = h.value("deferVerify", false);
     crypto::Sha256 disk;
     std::error_code ec;
     uint64_t onDisk = fs::file_size(dest, ec);
-    if (ec || onDisk != a.size || !hashPrefix(dest, a.size, disk) || toHex(disk.finish()) != a.expectedSha) {
+    if (ec || onDisk != a.size || (!deferVerify && (!hashPrefix(dest, a.size, disk) || toHex(disk.finish()) != a.expectedSha))) {
         fs::remove(dest, ec);
         fs::remove(a.metaPath, ec);
         active_.erase(tid);
@@ -232,7 +235,7 @@ json UploadReceiver::end(const json& h) {
     if (times_ && (a.createdMs || a.modifiedMs)) times_(dest, a.createdMs, a.modifiedMs);
     fs::remove(a.metaPath, ec);
     json r{{"t", "file.done"}, {"tid", tid}, {"path", paths::toUtf8(dest)}, {"name", paths::toUtf8(dest.filename())},
-           {"sha256", got}, {"size", a.size}, {"verifiedOnDisk", true}, {"folder", paths::toUtf8(a.dir.filename())}};
+           {"sha256", got}, {"size", a.size}, {"verifiedOnDisk", !deferVerify}, {"folder", paths::toUtf8(a.dir.filename())}};
     active_.erase(tid);
     return r;
 }
@@ -353,4 +356,261 @@ void cleanupStalePartials(const fs::path& root, int maxAgeHours) {
     }
 }
 
+// ---------------------------------------------------------------- segmented uploads
+
+std::shared_ptr<SegmentedUploads::Up> SegmentedUploads::find(const std::string& tid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = ups_.find(tid);
+    if (it == ups_.end()) throw ApiError("not_found", "unknown transfer (send it again)");
+    return it->second;
+}
+
+size_t SegmentedUploads::activeCount() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ups_.size();
+}
+
+json SegmentedUploads::missingRanges(const Up& u) {
+    // Compact [[first,last],...] block ranges so even a 20 GB file fits in one small header.
+    json r = json::array();
+    size_t n = u.have.size(), i = 0;
+    while (i < n) {
+        if (u.have[i]) { i++; continue; }
+        size_t j = i;
+        while (j + 1 < n && !u.have[j + 1]) j++;
+        r.push_back(json::array({i, j}));
+        i = j + 1;
+    }
+    return r;
+}
+
+json SegmentedUploads::open(const json& h) {
+    std::string tid = h.value("tid", std::string());
+    std::string name = h.value("name", std::string());
+    std::string dest = h.value("dest", std::string("downloads"));
+    auto ms = [&](const char* k) -> int64_t {
+        if (!h.contains(k) || !h[k].is_number_integer()) return 0;
+        int64_t v = h[k].get<int64_t>();
+        return v > 0 && v < 32503680000000LL ? v : 0;
+    };
+    if (!validTransferId(tid)) throw ApiError("invalid", "bad transfer id");
+    if (!h.contains("size") || !h["size"].is_number_unsigned()) throw ApiError("invalid", "size required");
+    if (!h.contains("block") || !h["block"].is_number_unsigned()) throw ApiError("invalid", "block required");
+    uint64_t size = h["size"].get<uint64_t>(), block = h["block"].get<uint64_t>();
+    if (size == 0) throw ApiError("invalid", "empty files are sent normally");
+    if (block < 64 * 1024 || block > kChunkSize) throw ApiError("invalid", "block size out of range");
+    if (size / block > 4'000'000) throw ApiError("invalid", "too many blocks");
+    std::string safe = paths::sanitizeFileName(name);
+    if (safe.empty()) throw ApiError("invalid", "unusable file name");
+
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t now = monotonicMs();
+    // Forget uploads nobody touched for 6 hours (their partial files are cleaned up separately).
+    for (auto it = ups_.begin(); it != ups_.end();) {
+        if (it->first != tid && now - it->second->lastUseMs > 6ull * 3600 * 1000) {
+            std::lock_guard<std::mutex> ul(it->second->mu);
+            if (it->second->f.is_open()) it->second->f.close();
+            it = ups_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    auto ex = ups_.find(tid);
+    if (ex != ups_.end()) {
+        // Same transfer again (reconnect / second route): continue where it is.
+        auto& u = *ex->second;
+        std::lock_guard<std::mutex> ul(u.mu);
+        if (u.size != size || u.block != block || u.safeName != safe) throw ApiError("invalid", "transfer id reused for another file");
+        u.lastUseMs = now;
+        return json{{"t", "file.seg.ready"}, {"tid", tid}, {"block", block}, {"missing", missingRanges(u)}};
+    }
+    if (ups_.size() >= 24) throw ApiError("busy", "too many concurrent uploads");
+    auto root = resolveDestination(roots_, dest, true);
+    if (!root) throw ApiError("permission", "destination not available");
+    std::error_code ec;
+    auto sp = fs::space(*root, ec);
+    if (!ec && sp.available < size + 64ull * 1024 * 1024) throw ApiError("no_space", "not enough free disk space");
+
+    auto u = std::make_shared<Up>();
+    u->tid = tid;
+    u->safeName = safe;
+    u->dest = dest;
+    u->dir = *root;
+    u->part = partialDir(*root) / paths::fromUtf8(tid + ".seg.orionpart");
+    u->size = size;
+    u->block = block;
+    u->createdMs = ms("created");
+    u->modifiedMs = ms("modified");
+    u->have.assign((size_t)((size + block - 1) / block), false);
+    u->lastUseMs = now;
+    { std::ofstream create(u->part, std::ios::binary | std::ios::trunc); }
+    fs::resize_file(u->part, size, ec);  // full size up front: no fragmentation, blocks land in place
+    if (ec) throw ApiError("io", "cannot create the file on the PC");
+    u->f.open(u->part, std::ios::binary | std::ios::in | std::ios::out);
+    if (!u->f.is_open()) throw ApiError("io", "cannot open temporary file");
+    ups_[tid] = u;
+    OLOGI("segmented upload %s: %s, %llu bytes in %zu blocks", tid.c_str(), safe.c_str(), (unsigned long long)size, u->have.size());
+    return json{{"t", "file.seg.ready"}, {"tid", tid}, {"block", block}, {"missing", missingRanges(*u)}};
+}
+
+void SegmentedUploads::chunk(const json& h, const Bytes& body) {
+    auto u = find(h.value("tid", std::string()));
+    if (!h.contains("offset") || !h["offset"].is_number_unsigned()) throw ApiError("invalid", "offset required");
+    uint64_t off = h["offset"].get<uint64_t>();
+    std::lock_guard<std::mutex> ul(u->mu);
+    if (u->finishing) throw ApiError("invalid", "transfer is finishing");
+    if (off % u->block != 0 || off >= u->size) throw ApiError("invalid", "bad block offset");
+    size_t idx = (size_t)(off / u->block);
+    uint64_t want = std::min<uint64_t>(u->block, u->size - off);
+    if (body.size() != want) throw ApiError("invalid", "bad block length");
+    u->f.seekp((std::streamoff)off);
+    u->f.write(reinterpret_cast<const char*>(body.data()), (std::streamsize)body.size());
+    if (!u->f) throw ApiError("io", "could not write to the PC's disk");
+    if (!u->have[idx]) {
+        u->have[idx] = true;
+        u->haveCount++;
+    }
+    u->lastUseMs = monotonicMs();
+}
+
+json SegmentedUploads::end(const json& h) {
+    std::string tid = h.value("tid", std::string());
+    std::string claimed = h.value("sha256", std::string());
+    if (!validSha(claimed)) throw ApiError("invalid", "sha256 must be 64 lowercase hex chars");
+    auto u = find(tid);
+    std::unique_lock<std::mutex> ul(u->mu);
+    if (u->haveCount != u->have.size()) {
+        json r{{"t", "file.seg.incomplete"}, {"tid", tid}, {"missing", missingRanges(*u)}};
+        return r;
+    }
+    u->finishing = true;
+    u->f.flush();
+    bool ok = (bool)u->f;
+    u->f.close();
+    auto drop = [&] {
+        std::error_code ec;
+        fs::remove(u->part, ec);
+        ul.unlock();
+        std::lock_guard<std::mutex> lk(mu_);
+        ups_.erase(tid);
+    };
+    if (!ok) {
+        drop();
+        throw ApiError("io", "could not finish writing the file on the PC");
+    }
+    // Read the whole file back from disk: proves both the network bytes and what landed on the SSD.
+    // With "deferVerify" this happens for the whole batch at the end (file.verify).
+    bool deferVerify = h.value("deferVerify", false);
+    crypto::Sha256 disk;
+    std::error_code ec;
+    if (fs::file_size(u->part, ec) != u->size || ec ||
+        (!deferVerify && (!hashPrefix(u->part, u->size, disk) || toHex(disk.finish()) != claimed))) {
+        drop();
+        throw ApiError("checksum", "SHA-256 mismatch; file discarded");
+    }
+    fs::path dest = moveIntoPlace(u->part, u->dir, u->safeName);
+    if (dest.empty()) {
+        drop();
+        throw ApiError("io", "could not move file into place");
+    }
+    if (times_ && (u->createdMs || u->modifiedMs)) times_(dest, u->createdMs, u->modifiedMs);
+    json r{{"t", "file.done"}, {"tid", tid}, {"path", paths::toUtf8(dest)}, {"name", paths::toUtf8(dest.filename())},
+           {"sha256", claimed}, {"size", u->size}, {"verifiedOnDisk", !deferVerify}, {"folder", paths::toUtf8(u->dir.filename())}};
+    ul.unlock();
+    std::lock_guard<std::mutex> lk(mu_);
+    ups_.erase(tid);
+    OLOGI("segmented upload %s verified (%s)", tid.c_str(), paths::toUtf8(dest.filename()).c_str());
+    return r;
+}
+
+void SegmentedUploads::cancel(const json& h) {
+    std::string tid = h.value("tid", std::string());
+    std::shared_ptr<Up> u;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = ups_.find(tid);
+        if (it == ups_.end()) return;
+        u = it->second;
+        ups_.erase(it);
+    }
+    std::lock_guard<std::mutex> ul(u->mu);
+    if (u->f.is_open()) u->f.close();
+    std::error_code ec;
+    fs::remove(u->part, ec);
+}
+
+// ---------------------------------------------------------------- batch verification
+
+json verifySavedFile(const RootResolver& roots, const json& h) {
+    std::string dest = h.value("dest", std::string());
+    std::string name = h.value("name", std::string());
+    std::string sha = h.value("sha256", std::string());
+    if (!validSha(sha)) throw ApiError("invalid", "sha256 must be 64 lowercase hex chars");
+    if (!h.contains("size") || !h["size"].is_number_unsigned()) throw ApiError("invalid", "size required");
+    uint64_t size = h["size"].get<uint64_t>();
+    // Only a plain file name inside one of the destination folders: never a path.
+    if (name.empty() || paths::sanitizeFileName(name) != name) throw ApiError("invalid", "bad file name");
+    auto root = resolveDestination(roots, dest, false);
+    if (!root) throw ApiError("not_found", "folder not found");
+    fs::path p = *root / paths::fromUtf8(name);
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) return json{{"t", "ok"}, {"verified", false}, {"reason", "missing"}};
+    uint64_t have = fs::file_size(p, ec);
+    if (ec || have != size) return json{{"t", "ok"}, {"verified", false}, {"reason", "size"}};
+    crypto::Sha256 hsh;
+    if (!hashPrefix(p, size, hsh)) return json{{"t", "ok"}, {"verified", false}, {"reason", "unreadable"}};
+    bool ok = toHex(hsh.finish()) == sha;
+    return json{{"t", "ok"}, {"verified", ok}, {"reason", ok ? "" : "checksum"}};
+}
+
+json destinationSpace(const RootResolver& roots, const json& h) {
+    auto root = resolveDestination(roots, h.value("dest", std::string("downloads")), true);
+    if (!root) throw ApiError("permission", "destination not available");
+    std::error_code ec;
+    auto sp = fs::space(*root, ec);
+    if (ec) throw ApiError("io", "could not read the free space");
+    return json{{"t", "ok"}, {"free", (uint64_t)sp.available}, {"total", (uint64_t)sp.capacity}};
+}
+
+json filesPresent(const RootResolver& roots, const json& h) {
+    if (!h.contains("files") || !h["files"].is_array()) throw ApiError("invalid", "files required");
+    const json& files = h["files"];
+    if (files.size() > 5000) throw ApiError("invalid", "at most 5000 files per request");
+    json have = json::array(), names = json::array();
+    auto root = resolveDestination(roots, h.value("dest", std::string("downloads")), false);
+    for (const auto& f : files) {
+        std::string found;
+        if (root && f.is_object() && f.contains("size") && f["size"].is_number_unsigned()) {
+            std::string name = f.value("name", std::string());
+            uint64_t size = f["size"].get<uint64_t>();
+            if (!name.empty() && paths::sanitizeFileName(name) == name) {
+                auto same = [&](const std::string& n) {
+                    std::error_code ec;
+                    fs::path p = *root / paths::fromUtf8(n);
+                    return fs::is_regular_file(p, ec) && !ec && fs::file_size(p, ec) == size && !ec;
+                };
+                if (same(name)) {
+                    found = name;
+                } else {
+                    // Saved earlier under a numbered name because another file had taken the name.
+                    std::string stem = name, ext;
+                    size_t dot = name.rfind('.');
+                    if (dot != std::string::npos && dot > 0) {
+                        stem = name.substr(0, dot);
+                        ext = name.substr(dot);
+                    }
+                    for (int i = 1; i <= 20 && found.empty(); i++) {
+                        std::string n = stem + " (" + std::to_string(i) + ")" + ext;
+                        if (same(n)) found = n;
+                    }
+                }
+            }
+        }
+        have.push_back(!found.empty());
+        names.push_back(found);
+    }
+    return json{{"t", "ok"}, {"have", have}, {"names", names}};
+}
+
 }  // namespace orion
+

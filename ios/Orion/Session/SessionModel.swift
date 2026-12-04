@@ -121,6 +121,7 @@ final class SessionModel {
         if let h = HostStore.primary {
             host = h
             state = .saved
+            transfers.restoreSaved()  // an unfinished batch continues when the PC is reachable
             if AppSettings.shared.autoConnect {
                 connect()
             } else {
@@ -196,6 +197,7 @@ final class SessionModel {
             if Task.isCancelled { client.close(); return }
             attachAgent(client)
             route = r
+            transfers.connectionAvailable()
             state = .authenticated
             agentVersion = client.hello["agentVersion"] as? String
             if let p = client.hello["privacy"] as? [String: Any] { privacy.update(p) }

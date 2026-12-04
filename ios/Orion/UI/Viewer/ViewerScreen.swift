@@ -56,16 +56,12 @@ struct TurboTransferOverlay: View {
                 Text("Turbo transfer").font(.headline).foregroundStyle(.white.opacity(0.75))
                 Text("The screen is paused so your files get the full connection.")
                     .font(.caption).foregroundStyle(.white.opacity(0.45)).multilineTextAlignment(.center)
+                BatchProgressCard(dark: true)
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(maxWidth: 380)
                 if let it = current {
-                    VStack(spacing: 6) {
-                        Text(it.name).font(.subheadline).foregroundStyle(.white.opacity(0.8)).lineLimit(1).truncationMode(.middle)
-                        ProgressView(value: it.size > 0 ? min(Double(it.transferred) / Double(it.size), 1) : 0)
-                            .tint(.white.opacity(0.6))
-                        Text(detail(it)).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.5))
-                    }
-                    .frame(maxWidth: 360)
-                } else {
-                    ProgressView().tint(.white.opacity(0.5))
+                    Text(it.name).font(.caption).foregroundStyle(.white.opacity(0.45)).lineLimit(1).truncationMode(.middle)
+                        .frame(maxWidth: 360)
                 }
                 if waiting > 0 {
                     Text("\(waiting) more waiting").font(.caption).foregroundStyle(.white.opacity(0.4))

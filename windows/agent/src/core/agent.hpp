@@ -68,6 +68,7 @@ private:
 
     Platform& p_;
     TlsServer server_;
+    SegmentedUploads segs_;  // shared by all connections (one file may arrive over cable and Wi-Fi at once)
     std::unique_ptr<UsbLink> usb_;  // cable tunnels to the iPhone (Apple Mobile Device Service)
     crypto::Identity identity_;
     std::string hostId_;
