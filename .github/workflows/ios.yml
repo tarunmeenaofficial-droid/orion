@@ -87,4 +87,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp ios/Orion-unsigned.ipa Orion.ipa
+          notes="docs/releases/$GITHUB_REF_NAME.md"; [ -f "$notes" ] || notes=/dev/null
+          # Both workflows race to create the release; the loser just uploads.
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "ORION $GITHUB_REF_NAME" --notes-file "$notes" -R "$GITHUB_REPOSITORY" || true
           gh release upload "$GITHUB_REF_NAME" Orion.ipa ios/Orion-dSYM.zip --clobber -R "$GITHUB_REPOSITORY"
