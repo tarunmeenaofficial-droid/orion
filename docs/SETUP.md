@@ -9,26 +9,33 @@
    - adds one firewall rule (TCP 47900, only from your LAN and Tailscale's 100.64.0.0/10),
    - registers the **OrionAgent** scheduled task (starts at sign-in, no window, restarts if it crashes),
    - optionally installs **Tailscale**, then shows the **pairing QR code**.
-3. Privacy mode: keep the setup option **"Privacy mode: add a virtual display"** ticked. It installs the signed
-   open-source *Virtual Display Driver*; Windows asks once to approve the driver (click **Install**). Orion keeps
-   that virtual screen switched off except while privacy mode is on.
+3. Privacy mode needs no extra setup: the laptop panel goes black at lowest brightness, and that black window is
+   excluded from capture, so your iPhone still shows the desktop.
+
+## 2. iPhone app (≈ 5 minutes, free Apple ID)
+1. On GitHub open **Actions → iOS**, pick the newest green run and download the **Orion-unsigned-ipa** artifact
+   (or take the IPA from the latest **Release**). Unzip it to get `Orion.ipa`.
+2. Install **Sideloadly** on the PC, connect the iPhone by cable, drag `Orion.ipa` into Sideloadly, enter your
+   Apple ID and click **Start**.
+3. On the iPhone: *Settings › General › VPN & Device Management* → trust your Apple ID, and turn on
+   *Settings › Privacy & Security › Developer Mode* (iOS asks to restart once).
 4. Free Apple IDs sign apps for **7 days**: re-run Sideloadly weekly (enable its "auto refresh" with the
    Sideloadly daemon to do it over Wi-Fi). A paid Apple Developer account ($99/yr) signs for 1 year.
 
-## 4. Pair (once)
+## 3. Pair (once)
 Open Orion on the iPhone → **Pair PC** → scan the QR (allow camera + Local Network when asked) → check that the
 **6-digit code** on the phone matches the PC → click **Yes** on the PC. The phone pairs with the agent and
 Sunshine in one go and opens the desktop. Next launches connect automatically.
 No camera? Tap *Enter code manually* and type the 8-character code and an address from the PC window.
 
-## 5. Away from home (Internet) — Tailscale
+## 4. Away from home (Internet) — Tailscale
 1. Install Tailscale on the PC (installer offers it) and the iPhone (App Store), sign in with the **same account**.
 2. That's it: the agent reports its Tailscale address and the app tries it automatically
    (*Settings › Route*: **LAN first** (default) / **Internet first** / **Fastest**). You can also type the
    Tailscale name (e.g. `victus`) in *Settings › Connection*.
 Traffic is end-to-end encrypted (WireGuard) and usually peer-to-peer; no ports are opened on your router.
 
-## 6. Direct hotspot, no internet (lowest lag)
+## 5. Direct hotspot, no internet (lowest lag)
 The laptop's own Wi-Fi hotspot gives the iPhone a one-hop link — no router, no internet needed.
 1. Open Orion on the PC › **Start hotspot**. If the laptop has no internet, the button says
    **Set up offline hotspot**: click it once and approve the admin prompt. Orion adds Microsoft's built-in

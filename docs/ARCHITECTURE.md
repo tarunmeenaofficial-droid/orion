@@ -102,16 +102,12 @@ user-visible reason (`hostUnreachable`, `localNetworkDenied`, `authFailed`, `net
 `sunshineNotRunning`, `pairingRequired`).
 
 ## 6. Privacy mode (honest implementation)
-Goal: laptop panel physically dark, remote session still live, PC awake.
-* **Preferred**: a signed virtual display (Virtual Display Driver, MIT, signed) installed only with
-  explicit consent by the installer. Privacy ON = `SetDisplayConfig` topology "external only" onto the
-  virtual display → internal panel is *off* (not black), Sunshine captures the virtual display.
-* **Without** the virtual display, turning the only panel off leaves nothing to capture; the
-  agent reports `unsupported: needs virtual display` and the UI disables the toggle with that
-  reason. A black overlay is never presented as "panel off".
-* Safety: original topology saved before change; restored on toggle-off, session loss
+Goal: laptop panel dark, remote session still live, PC awake.
+* Since 1.7.0 privacy uses the **black-screen method**: a full-screen black window marked
+  `WDA_EXCLUDEFROMCAPTURE` (so Sunshine still captures the real desktop) with panel brightness at 0.
+  The earlier virtual-display option was removed; the uninstaller still removes a previously installed one.
+* Safety: brightness and state saved before the change; restored on toggle-off, session loss
   (watchdog 20 s without heartbeat), agent exit, or local hotkey **Ctrl+Alt+Shift+F12**.
-  Projector topology is preserved (privacy turns off only the internal panel path).
 
 ## 7. Display & projector
 `QueryDisplayConfig` / `SetDisplayConfig` with `SDC_TOPOLOGY_INTERNAL | CLONE | EXTEND | EXTERNAL`
