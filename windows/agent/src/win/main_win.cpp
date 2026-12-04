@@ -40,6 +40,7 @@ std::mutex g_hotspotMu;                  // guards g_hotspot writes / reads from
 std::atomic<bool> g_hotspotBusy{false};  // a PowerShell call is running
 std::wstring g_hotspotBusyText;
 bool g_hotspotUserAction = false;
+bool g_hotspotUserStopped = false;  // "Stop hotspot" was clicked: auto-start doesn't fight the user
 HWND g_hotspotBtn = nullptr, g_hotspotAutoChk = nullptr;
 HBRUSH g_darkBrush = nullptr;
 WifiTuning g_wifi;                       // Wi-Fi low-latency tweaks, restored on exit
@@ -299,7 +300,11 @@ const wchar_t* hotspotButtonLabel() {
 }
 
 void onHotspotButton(HWND owner) {
-    if (g_hotspot.on()) return hotspotRequest(2, true);
+    if (g_hotspot.on()) {
+        g_hotspotUserStopped = true;
+        return hotspotRequest(2, true);
+    }
+    g_hotspotUserStopped = false;
     if (!hotspotNeedsOfflineSetup()) return hotspotRequest(1, true);
     int a = MessageBoxW(owner,
                         L"Windows only starts Mobile Hotspot when it has a connection to share, even though the iPhone doesn't need "
@@ -403,6 +408,18 @@ std::wstring homeText() {
     t += live > 0 ? L"\x25CF  iPhone connected\n" : L"\x25CB  Waiting for your iPhone\n";
     t += sunRunning ? L"\x25CF  Streaming service running\n"
                     : (sunInstalled ? L"\x25CB  Streaming service (Sunshine) is stopped\n" : L"\x25CB  Streaming service (Sunshine) not installed\n");
+    // The cable link, so a "cable not connected" on the iPhone can be explained from the PC side.
+    json usb = g_agent->usbStatus();
+    if (!usb.value("service", false))
+        t += L"\x25CB  iPhone cable: Apple USB service missing (install Apple Devices)\n";
+    else if (!usb.value("attached", false))
+        t += L"\x25CB  iPhone cable: no iPhone on USB (unlock it and tap Trust)\n";
+    else if (!usb.value("ready", false))
+        t += L"\x25CB  iPhone cable: iPhone found, waiting for the Orion app to open\n";
+    else {
+        int mbps = usb.value("speedMbps", 0);
+        t += L"\x25CF  iPhone cable: connected" + std::wstring(mbps > 0 && mbps < 1000 ? L" (USB 2)" : mbps >= 1000 ? L" (USB 3)" : L"") + L"\n";
+    }
     t += L"\nPaired iPhones:\n";
     if (devs.empty()) t += L"   none yet - click Pair new iPhone\n";
     for (auto& d : devs) t += L"   " + widen(d.name) + L"\n";
@@ -449,7 +466,14 @@ LRESULT CALLBACK HomeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (LOWORD(wp) == ID_PAIR) PostMessageW(g_main, WM_SHOW_PAIRING, 0, 0);
             if (LOWORD(wp) == ID_LOG) ShellExecuteW(nullptr, L"open", dataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             if (LOWORD(wp) == ID_HOTSPOT) onHotspotButton(h);
-            if (LOWORD(wp) == ID_HOTSPOT_AUTO) setHotspotAutoStart(SendMessageW(g_hotspotAutoChk, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (LOWORD(wp) == ID_HOTSPOT_AUTO) {
+                bool on = SendMessageW(g_hotspotAutoChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                setHotspotAutoStart(on);
+                if (on) {
+                    g_hotspotUserStopped = false;
+                    if (!g_hotspot.on()) hotspotRequest(1, true);
+                }
+            }
             return 0;
         case WM_LBUTTONUP: {
             POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
@@ -655,6 +679,13 @@ LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (idleTicks >= 4) g_wifi.setStreaming(false);
                 static int n = 0;
                 if (++n % 8 == 0) netCheck();  // ~2 min
+                // "Turn on whenever Orion starts": Windows can't start the hotspot before Wi-Fi is up (at
+                // sign-in, right after installing) and turns it off by itself at times (sleep, adapter
+                // reset). Check every minute and start it again, unless the user stopped it.
+                if (n % 4 == 0 && hotspotAutoStart() && !g_hotspotUserStopped && !g_hotspotBusy && !hotspotNeedsOfflineSetup()) {
+                    if (!g_hotspot.on()) hotspotRequest(1, false);
+                    else if (n % 8 == 0) hotspotRequest(0, false);  // still on? (Windows may have stopped it)
+                }
             }
             return 0;
         case WM_PAIR_RESULT: {

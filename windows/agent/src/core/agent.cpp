@@ -218,6 +218,10 @@ bool Agent::revoke(const std::string& fp) {
     return true;
 }
 
+json Agent::usbStatus() const {
+    return usb_ ? usb_->status() : json{{"attached", false}, {"ready", false}, {"service", false}, {"off", true}};
+}
+
 size_t Agent::liveSessions() {
     std::lock_guard<std::mutex> lk(mu_);
     return sessions_.size();

@@ -44,6 +44,8 @@ public:
     std::vector<TrustedDevice> trustedDevices();
     bool revoke(const std::string& fingerprint);
     size_t liveSessions();
+    // USB cable state for the PC window: {attached, ready, speedMbps, service}.
+    json usbStatus() const;
 
 private:
     struct DeviceState {

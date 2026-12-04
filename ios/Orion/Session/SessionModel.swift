@@ -154,7 +154,7 @@ final class SessionModel {
             // decoding until we're back, then fetch a fresh keyframe.
             StreamEngine.shared.video.setPaused(true)
             if speakerMode { setScreenDark(false) }  // don't leave the lock screen at zero brightness
-            if !(AppSettings.shared.audioOutput != .laptop && state == .streaming) {
+            if !(localAudioWanted && state == .streaming) {
                 // Without active audio, iOS suspends us; end cleanly so the PC is not left mid-session.
                 Task { await suspendStream() }
                 transfers.resumeAfterStream()  // no picture while away: paused files continue
@@ -168,6 +168,17 @@ final class SessionModel {
             }
             if host != nil, !manualDisconnect, agent == nil || !(agent?.isOpen ?? false), screen != .pairing {
                 if screen == .viewer || screen == .offline || screen == .connecting || screen == .hub || screen == .transfer { connect() }
+            } else if screen == .viewer, mode.streams {
+                // The stream may have been ended when the app left the screen while the control channel
+                // survived: start the picture again instead of showing a frozen frame. (Checked a moment
+                // later, after any stop that was still finishing.)
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard screen == .viewer, mode.streams, state == .streaming, !StreamEngine.shared.running,
+                          UIApplication.shared.applicationState == .active, let h = host, let r = route else { return }
+                    Log.info("app back: restarting the \(mode) stream")
+                    await relaunchStream(host: h, route: r)
+                }
             }
         default: break
         }
