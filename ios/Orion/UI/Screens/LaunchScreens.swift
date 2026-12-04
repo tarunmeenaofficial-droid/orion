@@ -55,7 +55,7 @@ struct ConnectingView: View {
             .padding(.horizontal, 24)
             .accessibilityElement(children: .combine)
             Spacer()
-            Button("Cancel") { session.cancelConnect() }.padding(.bottom, 8)
+            Button("Cancel") { session.cancelStarting() }.padding(.bottom, 8)
             Button("Choose another device") {
                 session.cancelConnect()
                 session.screen = .pairing
@@ -139,7 +139,7 @@ private struct DeviceCard: View {
                 if session.host?.id != host.id { session.host = host }
                 session.connect(userInitiated: true)
             } label: {
-                Label("Open desktop", systemImage: "desktopcomputer").font(.headline).frame(maxWidth: .infinity).frame(height: 50)
+                Label("Connect", systemImage: "bolt.horizontal.fill").font(.headline).frame(maxWidth: .infinity).frame(height: 50)
             }
             .buttonStyle(.borderedProminent)
             if isCurrent || session.host == nil { CableTransferButton() }

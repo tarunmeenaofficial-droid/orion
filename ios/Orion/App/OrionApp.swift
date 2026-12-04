@@ -39,10 +39,21 @@ struct RootView: View {
                 OfflineView()
             case .viewer:
                 ViewerScreen()
+            case .hub:
+                HubView()
+            case .transfer:
+                TransferFocusView()
             }
         }
         .animation(UIAccessibility.isReduceMotionEnabled ? nil : .easeOut(duration: 0.2), value: session.screen)
-        .task { await session.launch() }
+        .task {
+            // UI tests: show the hub without a PC so its screens can be checked on the simulator.
+            if ProcessInfo.processInfo.arguments.contains("-uiTestHub") {
+                session.screen = .hub
+                return
+            }
+            await session.launch()
+        }
         .onOpenURL { url in
             // QR scanned with the iPhone Camera app: orion://pair?... opens Orion straight into pairing.
             guard url.scheme == "orion", url.host == "pair" else { return }

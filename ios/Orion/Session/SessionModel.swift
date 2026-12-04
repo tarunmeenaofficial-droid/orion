@@ -3,7 +3,15 @@ import Observation
 import Security
 import SwiftUI
 
-enum Screen: Equatable { case welcome, pairing, connecting, home, offline, viewer }
+enum Screen: Equatable { case welcome, pairing, connecting, home, offline, viewer, hub, transfer }
+
+/// What the user opened from the hub. Each mode starts only what it needs: the hub and Transfer run
+/// no stream at all (all of Wi-Fi, the cable and the PC go to files); Keyboard & Trackpad streams the
+/// picture with the sound left on the PC; Audio streams sound with a token picture.
+enum AppMode: Equatable {
+    case hub, desktop, trackpad, audio
+    var streams: Bool { self != .hub }
+}
 enum ControlMode: String, CaseIterable { case touch, mousepad, keyboard }
 
 enum OfflineReason: Equatable {
@@ -66,6 +74,10 @@ final class SessionModel {
     /// Times the PC ended the stream on purpose; several in a row means back off instead of looping.
     private var gracefulEnds: [Date] = []
     var controlMode: ControlMode = .touch
+    /// The mode chosen on the hub (a reconnect restores it).
+    var mode: AppMode = .hub
+    /// A short message on the hub (e.g. the streaming service isn't running on the PC).
+    var hubMessage: String?
     var drawerOpen = false
     var sheet: SheetKind?
     var lastError: String?
@@ -137,6 +149,7 @@ final class SessionModel {
         switch phase {
         case .background:
             InputSender.shared.releaseAll()  // never leave keys/buttons held on the PC
+            if transfers.isRunning { TransferKeepAlive.shared.secureForBackground() }  // keep sending while locked
             // iOS destroys video decoders in the background: keep receiving (sound continues), stop
             // decoding until we're back, then fetch a fresh keyframe.
             StreamEngine.shared.video.setPaused(true)
@@ -144,6 +157,7 @@ final class SessionModel {
             if !(AppSettings.shared.audioOutput != .laptop && state == .streaming) {
                 // Without active audio, iOS suspends us; end cleanly so the PC is not left mid-session.
                 Task { await suspendStream() }
+                transfers.resumeAfterStream()  // no picture while away: paused files continue
             }
         case .active:
             CableLink.shared.start()
@@ -152,7 +166,7 @@ final class SessionModel {
                 restoreLeftoverBrightness()
             }
             if host != nil, !manualDisconnect, agent == nil || !(agent?.isOpen ?? false), screen != .pairing {
-                if screen == .viewer || screen == .offline || screen == .connecting { connect() }
+                if screen == .viewer || screen == .offline || screen == .connecting || screen == .hub || screen == .transfer { connect() }
             }
         default: break
         }
@@ -184,8 +198,10 @@ final class SessionModel {
     private func runConnect(_ h: SavedHost) async {
         Log.info("connect: attempt \(attempt), screen \(screen), state \(state)")
         let reconnecting = screen == .viewer
+        // On the hub or the Transfer screen a reconnect happens quietly in the background.
+        let quiet = screen == .hub || screen == .transfer
         state = reconnecting ? .reconnecting(attempt) : .connecting
-        if !reconnecting { screen = .connecting }
+        if !reconnecting && !quiet { screen = .connecting }
         statusText = "Connecting to \(h.name)…"
         guard networkAvailable else { return fail(.networkUnavailable) }
 
@@ -215,11 +231,14 @@ final class SessionModel {
             let sun = client.hello["sunshine"] as? [String: Any] ?? [:]
             sunshineVersion = sun["version"] as? String
             sunshineEncoder = HostEncoder(rawValue: (sun["encoder"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "auto") ?? .auto
+            // The hub needs only the control channel: no stream until a mode asks for one.
+            guard mode.streams else { return enterHub() }
             if let running = sun["running"] as? Bool, !running { return fail(.sunshineNotRunning) }
 
             // 2. Negotiate the stream with Sunshine on the same proven address.
+            if mode == .audio && !speakerMode { prepareAudioMode() }
             state = .negotiating
-            statusText = "Starting desktop stream…"
+            statusText = startingText
             try await startStream(host: updated, ip: r.ip, remote: r.kind == .internet)
         } catch is CancellationError {
             return
@@ -328,14 +347,17 @@ final class SessionModel {
             // Self-heal: re-pair the stream through the trusted agent channel (no user action needed).
             statusText = "Re-pairing streaming service…"
             try await repairSunshine(host: h, ip: ip)
-            info = try await sunshine!.request("/serverinfo", https: true, timeout: 6)
+            guard let repaired = sunshine else { throw SunshineError(message: "The streaming service connection was reset. Try again.") }
+            info = try await repaired.request("/serverinfo", https: true, timeout: 6)
         }
+        // Held locally: another connect or mode switch may replace `sunshine` meanwhile.
+        guard let sun = sunshine else { throw SunshineError(message: "The streaming service connection was reset. Try again.") }
         let appVersion = info["appversion"] ?? "7.1.431.-1"
         let gfe = info["GfeVersion"]
         let codecs = Int32(info["ServerCodecModeSupport"] ?? "") ?? Int32(SCM_H264)
         let current = Int(info["currentgame"] ?? "0") ?? 0
 
-        let apps = try await sunshine!.request("/applist", https: true)
+        let apps = try await sun.request("/applist", https: true)
         var appId = "0"
         var lastName = ""
         for (tag, value) in apps.fields {
@@ -364,10 +386,10 @@ final class SessionModel {
         var riKeyId: UInt32 = 0
         withUnsafeMutableBytes(of: &riKeyId) { _ = SecRandomCopyBytes(kSecRandomDefault, 4, $0.baseAddress!) }
         let bitrate = step.bitrateKbps
-        let playOnPC = prefs.audioOutput != .iphone
+        let playOnPC = mode == .trackpad || prefs.audioOutput != .iphone  // Keyboard & Trackpad: sound stays on the PC
         let verb = current != 0 ? "/resume" : "/launch"
         let suffix = String(cString: LiGetLaunchUrlQueryParameters())
-        let launch = try await sunshine!.request(verb, [("appid", appId), ("mode", "\(w)x\(hgt)x\(fps)"), ("additionalStates", "1"),
+        let launch = try await sun.request(verb, [("appid", appId), ("mode", "\(w)x\(hgt)x\(fps)"), ("additionalStates", "1"),
                                                         ("sops", "0"), ("rikey", riKey.hex), ("rikeyid", "\(Int32(bitPattern: riKeyId))"),
                                                         ("localAudioPlayMode", playOnPC ? "1" : "0"),
                                                         ("surroundAudioInfo", "\((0x3 << 16) | 2)"), ("remoteControllersBitmap", "0"),
@@ -377,7 +399,7 @@ final class SessionModel {
                                codecSupport: codecs, width: w, height: hgt, fps: fps, bitrateKbps: bitrate, remote: remote,
                                hevc: prefs.preferHEVC, riKey: riKey, riKeyId: riKeyId)
         streamConfig = cfg
-        StreamEngine.shared.audio.playLocally = prefs.audioOutput != .laptop && !transferBoost  // turbo: sound off too
+        StreamEngine.shared.audio.playLocally = localAudioWanted && !transferBoost  // turbo: sound off too
         StreamEngine.shared.audio.lowLatency = !remote  // small audio buffer on the LAN / phone hotspot
         Log.info("stream: \(verb) app \(appId) \(w)x\(hgt)@\(fps) \(bitrate) kbps hevc=\(prefs.preferHEVC) codecs=\(codecs) via \(ip)")
         try await StreamEngine.shared.start(cfg)
@@ -441,8 +463,21 @@ final class SessionModel {
             offlineReason = nil
             if screen != .viewer {
                 screen = .viewer
-                controlMode = .touch
-                Orientation.request(.landscape)
+                switch mode {
+                case .trackpad:
+                    controlMode = .mousepad
+                    Orientation.request(.portrait)
+                case .audio:
+                    controlMode = .mousepad  // portrait under the audio screen
+                    Orientation.request(.portrait)
+                default:
+                    controlMode = .touch
+                    Orientation.request(.landscape)
+                }
+            }
+            if mode == .audio && speakerMode {
+                setScreenDark(true)
+                NowPlaying.shared.show(host: host?.name ?? "PC", muted: audio.muted)
             }
             UIApplication.shared.isIdleTimerDisabled = !speakerMode  // speaker mode may let the iPhone lock
         case .poorConnection(let poor):
@@ -453,7 +488,7 @@ final class SessionModel {
             exitTransferBoostQuietly()
             InputSender.shared.releaseAll()
             Task { await StreamEngine.shared.stop() }
-            if manualDisconnect { return }
+            if manualDisconnect || !mode.streams { return }  // back on the hub: the stream was ended on purpose
             Log.warn("stream terminated (\(code), graceful: \(graceful))")
             if graceful {
                 let now = Date()
@@ -492,7 +527,9 @@ final class SessionModel {
         exitSpeakerModeQuietly()
         offlineReason = reason
         state = .offline
-        screen = .offline
+        // The Transfer screen stays: the cable (and a Wi-Fi route already known) keep working.
+        if screen != .transfer { screen = .offline }
+        transfers.resumeAfterStream()  // files paused for the desktop continue
         UIApplication.shared.isIdleTimerDisabled = false
         Orientation.request(.portrait)
     }
@@ -536,6 +573,9 @@ final class SessionModel {
         agent?.close()
         agent = nil
         state = .disconnected
+        mode = .hub
+        exitSpeakerModeQuietly()
+        transfers.resumeAfterStream()
         drawerOpen = false
         sheet = nil
         UIApplication.shared.isIdleTimerDisabled = false
@@ -703,6 +743,7 @@ final class SessionModel {
         guard on != speakerMode else { return }
         if on {
             guard state == .streaming else { return }
+            if mode == .trackpad { mode = .desktop }  // the sound has to come to the iPhone now
             if AppSettings.shared.audioOutput == .laptop {
                 AppSettings.shared.audioOutput = .iphone  // sound must come to the phone
                 StreamEngine.shared.audio.playLocally = true
@@ -720,6 +761,7 @@ final class SessionModel {
             await refreshAudio()
         } else {
             speakerMode = false
+            if mode == .audio { mode = .desktop }  // "Show screen" from Audio continues as Desktop
             setScreenDark(false)
             NowPlaying.shared.hide()
             if UIApplication.shared.applicationState != .background && !transferBoost { StreamEngine.shared.video.setPaused(false) }
@@ -729,6 +771,132 @@ final class SessionModel {
                 statusText = "Bringing the picture back…"
                 await relaunchStream(host: h, route: r)
             }
+        }
+    }
+
+    // MARK: Hub and modes
+
+    /// Sound plays on the iPhone in this mode (Keyboard & Trackpad keeps it on the PC).
+    var localAudioWanted: Bool { mode != .trackpad && AppSettings.shared.audioOutput != .laptop }
+
+    private var startingText: String {
+        switch mode {
+        case .audio: return "Starting the PC's sound…"
+        case .trackpad: return "Starting the PC's screen (sound stays on the PC)…"
+        default: return "Starting desktop stream…"
+        }
+    }
+
+    /// Connected, nothing streaming: the hub.
+    private func enterHub() {
+        state = .authenticated
+        attempt = 0
+        offlineReason = nil
+        if screen != .transfer { screen = .hub }
+        UIApplication.shared.isIdleTimerDisabled = false
+        Orientation.request(.portrait)
+        Log.info("hub: connected to \(hostName), no stream running")
+    }
+
+    /// Opens a mode from the hub.
+    func openMode(_ m: AppMode) {
+        hubMessage = nil
+        guard m.streams else { return }
+        if let sun = agent?.hello["sunshine"] as? [String: Any], let running = sun["running"] as? Bool, !running {
+            hubMessage = OfflineReason.sunshineNotRunning.detail
+            return
+        }
+        mode = m
+        Log.info("hub: opening \(m)")
+        if m == .audio { prepareAudioMode() }
+        guard let h = host, let r = route, agent?.isOpen == true else {
+            connect(userInitiated: true)  // reconnects, then starts this mode
+            return
+        }
+        connectTask?.cancel()
+        retryTimer?.cancel()
+        manualDisconnect = false
+        attempt = 0
+        state = .negotiating
+        statusText = startingText
+        screen = .connecting
+        connectTask = Task {
+            do {
+                try await startStream(host: h, ip: r.ip, remote: r.kind == .internet)
+            } catch is CancellationError {
+                return
+            } catch let e as SunshineError {
+                lastError = e.message
+                scheduleRetry(.other(e.message))
+            } catch {
+                scheduleRetry(.other(error.localizedDescription))
+            }
+        }
+    }
+
+    func openTransfer() {
+        hubMessage = nil
+        screen = .transfer
+        Orientation.request(.portrait)
+    }
+
+    /// Leaves the Transfer screen: always back to the hub it came from. If the PC connection dropped
+    /// meanwhile, the hub shows "Reconnecting…" and brings it back quietly.
+    func closeTransfer() {
+        screen = .hub
+        if agent?.isOpen != true, host != nil, state != .connecting, state != .negotiating {
+            connect()
+        }
+    }
+
+    /// The user chose "Share speed": the picture stays on while files move.
+    func shareSpeedWithStream() { boostDeclined = true }
+
+    private func prepareAudioMode() {
+        if AppSettings.shared.audioOutput == .laptop {
+            AppSettings.shared.audioOutput = .iphone  // the sound must come to the phone
+        }
+        speakerMode = true
+        StreamEngine.shared.video.setPaused(true)  // token picture, never decoded
+    }
+
+    /// Ends the mode's stream and returns to the hub; the control channel stays connected.
+    func backToHub() async {
+        Log.info("hub: back from \(mode)")
+        mode = .hub
+        connectTask?.cancel()
+        retryTimer?.cancel()
+        firstFrameWatch?.cancel()
+        statsWatch?.cancel()
+        healthWatch?.cancel()
+        RunHealth.mark(streaming: false)
+        InputSender.shared.releaseAll()
+        exitSpeakerModeQuietly()
+        exitTransferBoostQuietly()
+        boostDeclined = false
+        drawerOpen = false
+        sheet = nil
+        adjustingQuality = false
+        await suspendStream()
+        UIApplication.shared.isIdleTimerDisabled = false
+        Orientation.request(.portrait)
+        if agent?.isOpen == true {
+            enterHub()
+        } else {
+            state = .disconnected
+            screen = .hub
+            connect()  // quietly brings the control channel back
+        }
+        transfers.resumeAfterStream()
+    }
+
+    /// Cancel on the "Starting…" screen: back to the hub if connected, else stop connecting.
+    func cancelStarting() {
+        if agent?.isOpen == true && mode.streams {
+            Task { await backToHub() }
+        } else {
+            mode = .hub
+            cancelConnect()
         }
     }
 
@@ -762,7 +930,7 @@ final class SessionModel {
             StreamEngine.shared.video.setPaused(true)
             StreamEngine.shared.audio.playLocally = false  // picture and sound off: everything goes to the files
         } else {
-            StreamEngine.shared.audio.playLocally = AppSettings.shared.audioOutput != .laptop
+            StreamEngine.shared.audio.playLocally = localAudioWanted
             if !speakerMode && UIApplication.shared.applicationState != .background { StreamEngine.shared.video.setPaused(false) }
         }
         Log.info(on ? "turbo transfer: screen paused while files move" : "turbo transfer: screen back")
@@ -776,7 +944,7 @@ final class SessionModel {
     private func exitTransferBoostQuietly() {
         guard transferBoost else { return }
         transferBoost = false
-        StreamEngine.shared.audio.playLocally = AppSettings.shared.audioOutput != .laptop
+        StreamEngine.shared.audio.playLocally = localAudioWanted
         if !speakerMode && UIApplication.shared.applicationState != .background { StreamEngine.shared.video.setPaused(false) }
     }
 
@@ -1013,7 +1181,7 @@ final class SessionModel {
 }
 
 enum SheetKind: String, Identifiable {
-    case shortcuts, power, display, audio, transfer, privacy, settings, help
+    case shortcuts, power, display, audio, transfer, privacy, settings, help, clipboard
     var id: String { rawValue }
 }
 
