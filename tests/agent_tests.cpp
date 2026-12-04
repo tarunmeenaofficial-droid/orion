@@ -511,6 +511,8 @@ static void integrationTests() {
     CHECK(h["t"] == "hello.ok" && !ctl.sid.empty() && h["perms"].size() == 4);
     CHECK(ctl.call({{"t", "ping"}})["t"] == "pong");
     json p1 = ctl.call({{"t", "power.action"}, {"action", "lock"}, {"id", 500}});
+    // The action runs just after the reply is sent (so the reply always reaches the phone): wait for it.
+    for (int i = 0; i < 100 && plat.powerCalls < 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(p1["acknowledged"] == true && plat.powerCalls == 1);
     json p2 = ctl.call({{"t", "power.action"}, {"action", "lock"}, {"id", 500}});  // duplicate delivery
     CHECK(p2["acknowledged"] == true && plat.powerCalls == 1);
